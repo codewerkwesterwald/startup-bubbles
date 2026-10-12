@@ -87,6 +87,20 @@
   .login-version { text-align: center; font-size: 11px; color: #9a90bd; margin: 6px 0 0; }
   .login-error { color: #FF5D8F; font-size: 12.5px; margin: 14px 0 0; min-height: 16px; text-align: center; }
 
+  /* Übergang Startseite -> App: in die Bubbles hineinzoomen */
+  .login-gate.gate-leaving { pointer-events: none; animation: gate-out 0.75s ease-in forwards; }
+  .login-gate.gate-leaving .deco-cluster { animation: cluster-zoom 0.75s cubic-bezier(0.55, 0, 0.35, 1) forwards; }
+  .login-gate.gate-leaving .login-content,
+  .login-gate.gate-leaving .login-note { animation: gate-text-out 0.3s ease-in forwards; }
+  @keyframes gate-out { 0%, 55% { opacity: 1; } 100% { opacity: 0; } }
+  @keyframes cluster-zoom { from { scale: 1; } to { scale: 6; } }
+  @keyframes gate-text-out { to { opacity: 0; translate: 0 16px; } }
+  #root.app-enter { animation: app-zoom 0.85s cubic-bezier(0.2, 0.8, 0.25, 1) 0.2s both; transform-origin: 50% 40%; }
+  @keyframes app-zoom { from { opacity: 0; scale: 1.18; } to { opacity: 1; scale: 1; } }
+  @media (prefers-reduced-motion: reduce) {
+    .login-gate.gate-leaving, .login-gate.gate-leaving *, #root.app-enter { animation-duration: 0.01ms !important; animation-delay: 0s !important; }
+  }
+
   @media (max-width: 420px) {
     .deco-cluster { transform: translate(-50%, -20%) scale(0.82); }
     .login-note { transform: translate(22px, -176px) rotate(-3deg); font-size: 20px; }
@@ -127,10 +141,23 @@
 
 <script>
   // ===== APP-VERSION — bei jedem Update erhöhen =====
-  window.APP_VERSION = "1.4.9";
+  window.APP_VERSION = "1.9.0";
   // URL des KI-Proxys (Cloudflare Worker) hier eintragen, z. B. "https://startup-bubbles-ki.DEINNAME.workers.dev"
   window.AI_ENDPOINT = "";
   window.APP_BUILD = "05.10.2026";
+  // Übergang Startseite -> App (Zoom in die Bubbles)
+  window.__enterApp = function () {
+    var gate = document.getElementById("login-gate");
+    var root = document.getElementById("root");
+    if (!gate || !root) return;
+    var wasVisible = gate.style.display !== "none";
+    root.style.display = "block";
+    if (!wasVisible) return;
+    gate.classList.add("gate-leaving");
+    root.classList.add("app-enter");
+    setTimeout(function () { gate.style.display = "none"; gate.classList.remove("gate-leaving"); }, 800);
+    setTimeout(function () { root.classList.remove("app-enter"); }, 1300);
+  };
 
   // ===== Nutzungsmessung — sendet NUR nach Einwilligung =====
   window.CONSENT_KEY = "sb_analytics_consent";
@@ -315,14 +342,15 @@
   onAuthStateChanged(auth, (user) => {
     currentUser = user;
     if (user) {
-      loginGate.style.display = "none";
-      rootEl.style.display = "block";
+      window.__enterApp();
       // window.__bubblesReady wird true, sobald das Babel-Skript unten fertig geladen ist
       if (window.__bubblesReady) {
         tryMount();
       }
     } else {
+      loginGate.classList.remove("gate-leaving");
       loginGate.style.display = "flex";
+      rootEl.classList.remove("app-enter");
       rootEl.style.display = "none";
       appMounted = false;
       rootEl.innerHTML = "";
@@ -376,14 +404,27 @@ function RocketSvg({ level, color, flying, uid }) {
   return (
     <svg viewBox="-14 -6 88 140" width="100%" height="100%" style={{ overflow: "visible" }}>
       <defs>
+        <radialGradient id={`rh${uid}`}>
+          <stop offset="0" stopColor="#FFE98A" stopOpacity="0.6" />
+          <stop offset="1" stopColor="#FFD54A" stopOpacity="0" />
+        </radialGradient>
         <linearGradient id={`rb${uid}`} x1="0" y1="0" x2="1" y2="1">
           <stop offset="0" stopColor="#FFF3B0" />
           <stop offset="0.5" stopColor="#FFD54A" />
           <stop offset="1" stopColor="#D99A0B" />
         </linearGradient>
       </defs>
+      {gold && <circle className="rocket-halo" cx="30" cy="52" r="50" fill={`url(#rh${uid})`} />}
+      {flying && (
+        <g className="rocket-smoke">
+          <circle className="smoke s1" cx="30" cy="106" r="5" fill="#ffffff" />
+          <circle className="smoke s2" cx="23" cy="106" r="4" fill="#ffffff" />
+          <circle className="smoke s3" cx="37" cy="106" r="4" fill="#ffffff" />
+        </g>
+      )}
       {flying && (
         <g className="rocket-flame">
+          <ellipse cx="30" cy="110" rx="15" ry="24" fill="#FFB347" opacity="0.28" />
           <path d="M23 96 Q30 138 37 96 Z" fill="#FF9F1C" />
           <path d="M26 96 Q30 124 34 96 Z" fill="#FFE27A" />
         </g>
@@ -434,6 +475,8 @@ function shade(hex, percent) {
 const STORAGE_KEY = "ideenwerkstatt:ideas";
 const PROJECTS_STORAGE_KEY = "ideenwerkstatt:projects";
 const GOALS_STORAGE_KEY = "ideenwerkstatt:goals";
+const SETTINGS_STORAGE_KEY = "ideenwerkstatt:settings";
+const TRASH_STORAGE_KEY = "ideenwerkstatt:trash";
 
 const GOAL_QUESTIONS = [
   {
@@ -499,6 +542,7 @@ const ONBOARD_STEPS = [CONSENT_STEP, ...GOAL_QUESTIONS];
 function emptyGoals() {
   return { ideaType: "", monthlyIncome: "", industries: [], timeframe: "", onboarded: false };
 }
+const TAB_ORDER = ["ideen", "projekte", "papierkorb", "analyse", "ziele", "profil"];
 const TOP_SCORER_PROJECT_MS = 28 * 24 * 60 * 60 * 1000; // 4 Wochen durchgehend Topscorer
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
@@ -717,6 +761,22 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
   const [ideas, setIdeas] = useState([]);
   const [projects, setProjects] = useState([]);
   const [goals, setGoals] = useState(null);
+  const [trash, setTrash] = useState([]);
+  const [trashConfirmId, setTrashConfirmId] = useState(null);
+  const trashConfirmTimeoutRef = useRef(null);
+  const [openProjectId, setOpenProjectId] = useState(null);
+  const [pvClosing, setPvClosing] = useState(false);
+  const [pvTitle, setPvTitle] = useState("");
+  const [pvDesc, setPvDesc] = useState("");
+  const [pvTodoText, setPvTodoText] = useState("");
+  const [pvTodoDue, setPvTodoDue] = useState("");
+  const [pvGoalText, setPvGoalText] = useState("");
+  const [pvGoalDate, setPvGoalDate] = useState("");
+  const [pvMsText, setPvMsText] = useState("");
+  const [pvMsDate, setPvMsDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [pvConfirm, setPvConfirm] = useState(false);
+  const pvConfirmTimeoutRef = useRef(null);
+  const [settings, setSettings] = useState({ maxIdeas: 0, maxProjects: 0 }); // 0 = unbegrenzt
   const [goalsDraft, setGoalsDraft] = useState(emptyGoals());
   const [onboardStep, setOnboardStep] = useState(0);
   const [loaded, setLoaded] = useState(false);
@@ -763,6 +823,12 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
   const dragRef = useRef({ id: null, idea: null, startX: 0, startY: 0, moved: false });
   const comingSoonTimeoutRef = useRef(null);
   const confirmDeleteTimeoutRef = useRef(null);
+  const [launchingId, setLaunchingId] = useState(null);
+  // Richtung des Tab-Wechsels (Slide nach links/rechts je nach Position in der Leiste)
+  const prevTabIdxRef = useRef(0);
+  const tabIdx = Math.max(0, TAB_ORDER.indexOf(activeTab));
+  const tabDir = tabIdx >= prevTabIdxRef.current ? 1 : -1;
+  useEffect(() => { prevTabIdxRef.current = tabIdx; }, [tabIdx]);
 
   useEffect(() => {
     (async () => {
@@ -788,6 +854,21 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
         }
       } catch (e) {
         // noch keine Projekte vorhanden
+      }
+      try {
+        const resT = await window.storage.get(TRASH_STORAGE_KEY, false);
+        if (resT && resT.value) setTrash(JSON.parse(resT.value));
+      } catch (e) {
+        // noch nichts im Papierkorb
+      }
+      try {
+        const resS = await window.storage.get(SETTINGS_STORAGE_KEY, false);
+        if (resS && resS.value) {
+          const st = JSON.parse(resS.value);
+          setSettings({ maxIdeas: Number(st.maxIdeas) || 0, maxProjects: Number(st.maxProjects) || 0 });
+        }
+      } catch (e) {
+        // noch keine Einstellungen — unbegrenzt
       }
       try {
         const resG = await window.storage.get(GOALS_STORAGE_KEY, false);
@@ -823,6 +904,52 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
       setError("Speichern hat nicht geklappt. Änderung bleibt nur lokal.");
     }
   }
+
+  async function persistTrash(next) {
+    setTrash(next);
+    try {
+      const res = await window.storage.set(TRASH_STORAGE_KEY, JSON.stringify(next), false);
+      if (!res) setError("Speichern hat nicht geklappt. Änderung bleibt nur lokal.");
+      else setError(null);
+    } catch (e) {
+      setError("Speichern hat nicht geklappt. Änderung bleibt nur lokal.");
+    }
+  }
+
+  async function persistSettings(next) {
+    setSettings(next);
+    try {
+      const res = await window.storage.set(SETTINGS_STORAGE_KEY, JSON.stringify(next), false);
+      if (!res) setError("Speichern hat nicht geklappt. Änderung bleibt nur lokal.");
+      else setError(null);
+    } catch (e) {
+      setError("Speichern hat nicht geklappt. Änderung bleibt nur lokal.");
+    }
+  }
+
+  function changeLimit(key, delta) {
+    const cur = settings[key] || 0;
+    const count = key === "maxIdeas" ? ideas.length : projects.length;
+    const noun = key === "maxIdeas" ? "Ideen" : "Projekte";
+    let nextVal;
+    if (cur === 0) {
+      // Von "unbegrenzt" aus nur nach oben: startet bei der aktuellen Anzahl
+      if (delta < 0) return;
+      nextVal = Math.min(99, Math.max(1, count));
+    } else {
+      nextVal = Math.min(99, Math.max(1, cur + delta));
+    }
+    if (nextVal === cur) return;
+    if (delta < 0 && count > nextVal) {
+      showToast(`Du hast schon ${count} ${noun}. Lösche erst welche, um das Limit auf ${nextVal} zu senken.`, 4200);
+      return;
+    }
+    persistSettings({ ...settings, [key]: nextVal });
+    track("limit_geaendert", { art: key === "maxIdeas" ? "ideen" : "projekte" });
+  }
+
+  const ideasFull = settings.maxIdeas > 0 && ideas.length >= settings.maxIdeas;
+  const projectsFull = settings.maxProjects > 0 && projects.length >= settings.maxProjects;
 
   async function persistGoals(next) {
     setGoals(next);
@@ -901,16 +1028,6 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
     track("projekt_geloescht", { quelle: "karte" });
   }
 
-  function demoteToIdea(id) {
-    const project = projects.find((p) => p.id === id);
-    if (!project) return;
-    const { promotedAt, promotedScore, ideaStatus, ...rest } = project;
-    const restored = { ...rest, status: ideaStatusOf(project), topScorerSince: null };
-    persistProjects(projects.filter((p) => p.id !== id));
-    persist([...ideas, restored]);
-    track("projekt_zurueckgestuft", { quelle: "karte" });
-  }
-
   // Prüft bei jeder Datenänderung, wer aktuell Topscorer ist, merkt sich seit wann,
   // und befördert eine Idee automatisch zum Projekt, sobald sie 4 Wochen durchgehend
   // die höchste Bewertung aller Ideen hatte.
@@ -946,7 +1063,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
     });
 
     const currentTop = nextIdeas.find((i) => i.id === topIdea.id);
-    if (currentTop.topScorerSince && now - currentTop.topScorerSince >= TOP_SCORER_PROJECT_MS) {
+    if (currentTop.topScorerSince && now - currentTop.topScorerSince >= TOP_SCORER_PROJECT_MS && !projectsFull) {
       const { topScorerSince, ...rest } = currentTop;
       const promoted = { ...rest, ideaStatus: currentTop.status, status: "aktiv", promotedAt: now, promotedScore: topScore };
       const remainingIdeas = nextIdeas.filter((i) => i.id !== topIdea.id);
@@ -963,6 +1080,10 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
   }, [ideas, loaded]);
 
   function openNewForm() {
+    if (ideasFull) {
+      showToast(`Ideen-Limit erreicht (${settings.maxIdeas}) — im Profil änderbar`);
+      return;
+    }
     setDraft(emptyDraft());
     setEditId(null);
     setEditTarget("idea");
@@ -984,13 +1105,138 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
   }
 
   function openProjectEdit(project) {
-    setDraft({ ...emptyDraft(), ...normalizeProject(project), milestones: project.milestones || [] });
-    setEditId(project.id);
-    setEditTarget("project");
-    setShowForm(true);
-    setModalEvalExpanded(true);
-    setMilestoneText("");
-    setMilestoneDate(new Date().toISOString().slice(0, 10));
+    setOpenProjectId(project.id);
+    setPvTitle(project.title || "");
+    setPvDesc(project.description || "");
+    setPvTodoText(""); setPvTodoDue(""); setPvGoalText(""); setPvGoalDate(""); setPvMsText("");
+    setPvMsDate(new Date().toISOString().slice(0, 10));
+    setPvConfirm(false);
+    track("projekt_geoeffnet");
+  }
+
+  function closeProject(immediate) {
+    setPvConfirm(false);
+    if (immediate === true || !openProjectId) {
+      setOpenProjectId(null);
+      setPvClosing(false);
+      return;
+    }
+    setPvClosing(true);
+    setTimeout(() => { setOpenProjectId(null); setPvClosing(false); }, 230);
+  }
+
+  function updateProject(id, patch) {
+    persistProjects(projects.map((p) => (p.id === id ? { ...p, ...patch } : p)));
+  }
+
+  function pvSaveText(p) {
+    const title = pvTitle.trim() || p.title;
+    if (title !== p.title || pvDesc !== (p.description || "")) updateProject(p.id, { title, description: pvDesc });
+    if (!pvTitle.trim()) setPvTitle(p.title);
+  }
+
+  function pvAddTodo(p) {
+    if (!pvTodoText.trim()) return;
+    const t = { id: uid(), text: pvTodoText.trim(), done: false, due: pvTodoDue || "" };
+    updateProject(p.id, { todos: [...(p.todos || []), t] });
+    setPvTodoText(""); setPvTodoDue("");
+    track("todo_hinzugefuegt");
+  }
+  function pvToggleTodo(p, id) {
+    updateProject(p.id, { todos: (p.todos || []).map((t) => (t.id === id ? { ...t, done: !t.done } : t)) });
+    track("todo_umgeschaltet");
+  }
+  function pvRemoveTodo(p, id) {
+    updateProject(p.id, { todos: (p.todos || []).filter((t) => t.id !== id) });
+  }
+  function pvAddGoal(p) {
+    if (!pvGoalText.trim()) return;
+    const g = { id: uid(), text: pvGoalText.trim(), done: false, date: pvGoalDate || "" };
+    updateProject(p.id, { goals: [...(p.goals || []), g] });
+    setPvGoalText(""); setPvGoalDate("");
+    track("projektziel_hinzugefuegt");
+  }
+  function pvToggleGoal(p, id) {
+    updateProject(p.id, { goals: (p.goals || []).map((g) => (g.id === id ? { ...g, done: !g.done } : g)) });
+    track("projektziel_umgeschaltet");
+  }
+  function pvRemoveGoal(p, id) {
+    updateProject(p.id, { goals: (p.goals || []).filter((g) => g.id !== id) });
+  }
+  function pvAddMilestone(p) {
+    if (!pvMsText.trim()) return;
+    const m = { id: uid(), text: pvMsText.trim(), date: pvMsDate || new Date().toISOString().slice(0, 10) };
+    updateProject(p.id, { milestones: [...(p.milestones || []), m] });
+    setPvMsText("");
+    track("meilenstein_hinzugefuegt", { anzahl: 1 });
+  }
+  function pvRemoveMilestone(p, id) {
+    updateProject(p.id, { milestones: (p.milestones || []).filter((m) => m.id !== id) });
+  }
+  function pvArmConfirm() {
+    setPvConfirm(true);
+    clearTimeout(pvConfirmTimeoutRef.current);
+    pvConfirmTimeoutRef.current = setTimeout(() => setPvConfirm(false), 3500);
+  }
+
+  // Löschen = in den Papierkorb legen (alle Infos bleiben erhalten)
+  function pvDelete(p) {
+    if (!pvConfirm) { pvArmConfirm(); return; }
+    clearTimeout(pvConfirmTimeoutRef.current);
+    persistProjects(projects.filter((x) => x.id !== p.id));
+    persistTrash([...trash, { ...p, deletedAt: Date.now() }]);
+    track("projekt_in_papierkorb");
+    closeProject(true);
+    showToast("Projekt liegt jetzt im Papierkorb 🗑️");
+  }
+
+  function restoreItem(item) {
+    if ((item.kind || "project") !== "idea") { restoreProject(item); return; }
+    if (ideasFull) {
+      showToast(`Ideen-Limit erreicht (${settings.maxIdeas}) — im Profil änderbar`);
+      return;
+    }
+    const { deletedAt, kind, ...rest } = item;
+    persistTrash(trash.filter((x) => x.id !== item.id));
+    persist([...ideas, { ...rest, topScorerSince: null }]);
+    track("idee_reaktiviert");
+    setActiveTab("ideen");
+    showToast("Idee reaktiviert 💡");
+  }
+
+  function purgeFromList(item) {
+    if (trashConfirmId !== item.id) {
+      setTrashConfirmId(item.id);
+      clearTimeout(trashConfirmTimeoutRef.current);
+      trashConfirmTimeoutRef.current = setTimeout(() => setTrashConfirmId(null), 3500);
+      return;
+    }
+    clearTimeout(trashConfirmTimeoutRef.current);
+    setTrashConfirmId(null);
+    persistTrash(trash.filter((x) => x.id !== item.id));
+    track("papierkorb_endgueltig_geloescht", { art: (item.kind || "project") === "idea" ? "idee" : "projekt" });
+  }
+
+  function restoreProject(p) {
+    if (projectsFull) {
+      showToast(`Projekt-Limit erreicht (${settings.maxProjects}) — im Profil änderbar`);
+      return;
+    }
+    const { deletedAt, kind, ...rest } = p;
+    persistTrash(trash.filter((x) => x.id !== p.id));
+    persistProjects([...projects, rest]);
+    track("projekt_reaktiviert");
+    closeProject(true);
+    setActiveTab("projekte");
+    showToast("Projekt reaktiviert 🚀");
+  }
+
+  function purgeProject(p) {
+    if (!pvConfirm) { pvArmConfirm(); return; }
+    clearTimeout(pvConfirmTimeoutRef.current);
+    persistTrash(trash.filter((x) => x.id !== p.id));
+    track("projekt_endgueltig_geloescht");
+    closeProject(true);
   }
 
   function addMilestone() {
@@ -1125,8 +1371,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
       persistProjects(projects.filter((p) => p.id !== editId));
       track("projekt_geloescht", { quelle: "fenster" });
     } else {
-      persist(ideas.filter((i) => i.id !== editId));
-      track("idee_geloescht", { quelle: "fenster" });
+      moveIdeaToTrash(editId, "fenster");
     }
     setShowForm(false);
     setDraft(emptyDraft());
@@ -1141,31 +1386,9 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
     setConfirmDelete(false);
   }, [showForm]);
 
-  function demoteToIdeaFromModal() {
-    if (!editId) return;
-    let finalDraft = draft;
-    if (milestoneText.trim()) {
-      const m = { id: uid(), text: milestoneText.trim(), date: milestoneDate || new Date().toISOString().slice(0, 10) };
-      finalDraft = { ...draft, milestones: [...(draft.milestones || []), m] };
-    }
-    const original = projects.find((p) => p.id === editId);
-    const merged = { ...finalDraft, id: editId, createdAt: original ? original.createdAt : Date.now(), topScorerSince: null, analysis: original ? original.analysis : finalDraft.analysis };
-    merged.status = ideaStatusOf(original);
-    delete merged.ideaStatus;
-    delete merged.promotedAt;
-    delete merged.promotedScore;
-    persistProjects(projects.filter((p) => p.id !== editId));
-    persist([...ideas, merged]);
-    track("projekt_zurueckgestuft", { quelle: "fenster" });
-    setShowForm(false);
-    setDraft(emptyDraft());
-    setEditId(null);
-    setEditTarget("idea");
-    setMilestoneText("");
-  }
-
   function promoteToProjectManually() {
     if (!editId || editTarget !== "idea") return;
+    if (projectsFull) { showToast(`Projekt-Limit erreicht (${settings.maxProjects}) — im Profil änderbar`); return; }
     let finalDraft = draft;
     if (milestoneText.trim()) {
       const m = { id: uid(), text: milestoneText.trim(), date: milestoneDate || new Date().toISOString().slice(0, 10) };
@@ -1186,9 +1409,17 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
     setMilestoneText("");
   }
 
-  function removeIdea(id) {
+  function moveIdeaToTrash(id, quelle) {
+    const idea = ideas.find((i) => i.id === id);
+    if (!idea) return;
     persist(ideas.filter((i) => i.id !== id));
-    track("idee_geloescht", { quelle: "liste" });
+    persistTrash([...trash, { ...idea, kind: "idea", deletedAt: Date.now() }]);
+    track("idee_geloescht", { quelle });
+    showToast("Idee liegt jetzt im Papierkorb 🗑️");
+  }
+
+  function removeIdea(id) {
+    moveIdeaToTrash(id, "liste");
   }
 
   function changeStatus(id, status) {
@@ -1210,10 +1441,10 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
     });
   }
 
-  function showToast(message) {
+  function showToast(message, ms) {
     setComingSoonMsg(message);
     clearTimeout(comingSoonTimeoutRef.current);
-    comingSoonTimeoutRef.current = setTimeout(() => setComingSoonMsg(""), 2200);
+    comingSoonTimeoutRef.current = setTimeout(() => setComingSoonMsg(""), ms || 2200);
   }
 
   function showComingSoon(label) {
@@ -1478,7 +1709,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
 
   // Solange ein Fenster (Modal/Onboarding) offen ist, wird der Hintergrund fixiert,
   // damit ausschließlich das Fenster scrollbar ist (wichtig für iOS Safari).
-  const lockScroll = showForm || needsOnboarding || consentOpen;
+  const lockScroll = showForm || needsOnboarding || consentOpen || !!openProjectId;
   useEffect(() => {
     if (!lockScroll) return;
     const body = document.body;
@@ -1628,7 +1859,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
   }, {});
 
   return (
-    <div className="wrap">
+    <div className={`wrap${openProjectId && !pvClosing ? " pv-open" : ""}`}>
       <style>{`
         @import url('https://fonts.googleapis.com/css2?family=Baloo+2:wght@500;600;700;800&family=Nunito:wght@400;600;700;800&display=swap');
 
@@ -1951,6 +2182,199 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
         @keyframes rocket-flicker { from { transform: scaleY(0.82); } to { transform: scaleY(1.12); } }
         @keyframes rocket-twinkle { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
         @keyframes rocket-shake { 0%, 100% { transform: translateX(0); } 25% { transform: translateX(-2px) rotate(-2deg); } 75% { transform: translateX(2px) rotate(2deg); } }
+        .pv {
+          position: fixed; inset: 0; z-index: 55; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
+          background: linear-gradient(135deg, #FFF3E0 0%, #FDE7EF 32%, #EEE3FB 62%, #E3F3FF 100%);
+          padding-bottom: calc(40px + env(safe-area-inset-bottom, 0px));
+        }
+        .pv-top {
+          position: sticky; top: 0; z-index: 2; display: flex; justify-content: space-between; align-items: center; gap: 10px;
+          padding: max(12px, env(safe-area-inset-top, 0px)) 16px 12px;
+          background: rgba(255,255,255,0.82); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+          box-shadow: 0 4px 16px rgba(43,34,80,0.08);
+        }
+        .pv-back { background: none; border: none; cursor: pointer; font-family: 'Nunito', sans-serif; font-weight: 800; font-size: 15px; color: var(--ink); padding: 6px 4px; }
+        .pv-status { border-width: 2px; border-radius: 999px; padding: 6px 12px; font-weight: 700; background: #fff; }
+        .pv-body { max-width: 720px; margin: 0 auto; padding: 18px 16px 0; display: flex; flex-direction: column; gap: 16px; }
+        .pv-hero { display: flex; align-items: center; gap: 14px; }
+        .pv-rocket { width: 58px; height: 96px; flex-shrink: 0; }
+        .pv-hero-text { flex: 1; min-width: 0; }
+        .pv-title {
+          width: 100%; border: none; background: transparent; font-family: 'Baloo 2', cursive; font-size: 24px; font-weight: 700;
+          color: var(--ink); padding: 4px 0; border-bottom: 2px dashed transparent;
+        }
+        .pv-title:focus { outline: none; border-bottom-color: var(--line); }
+        .pv-level { font-size: 12.5px; color: var(--ink-dim); font-weight: 700; margin-top: 2px; }
+        .pv-desc {
+          width: 100%; background: rgba(255,255,255,0.7); border: 1px solid var(--line); border-radius: 14px; padding: 10px 12px;
+          font-family: 'Nunito', sans-serif; font-size: 14px; color: var(--ink); resize: vertical;
+        }
+        .pv-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+        .pv-stat { background: var(--surface); border-radius: 16px; box-shadow: var(--card-shadow); padding: 12px 6px; text-align: center; }
+        .pv-stat b { display: block; font-family: 'Baloo 2', cursive; font-size: 20px; color: var(--ink); }
+        .pv-stat span { font-size: 10.5px; color: var(--ink-dim); font-weight: 700; }
+        .pv-bar { height: 10px; background: rgba(255,255,255,0.8); border-radius: 999px; overflow: hidden; margin-top: -4px; }
+        .pv-bar-fill { height: 100%; border-radius: 999px; transition: width 0.4s ease; }
+        .pv-section { background: var(--surface); border-radius: var(--card-radius); box-shadow: var(--card-shadow); padding: 16px; }
+        .pv-section h3 { font-family: 'Baloo 2', cursive; font-size: 17px; font-weight: 600; margin: 0 0 10px; color: var(--ink); }
+        .pv-empty { font-size: 13px; color: var(--ink-dim); margin: 0 0 10px; }
+        .pv-item { display: flex; align-items: center; gap: 10px; padding: 9px 4px; border-bottom: 1px solid var(--line); }
+        .pv-check {
+          width: 26px; height: 26px; border-radius: 50%; border: 2px solid var(--ink-dim); background: #fff; flex-shrink: 0;
+          cursor: pointer; font-size: 14px; font-weight: 800; color: #fff; display: flex; align-items: center; justify-content: center; padding: 0;
+        }
+        .pv-done .pv-check { background: var(--teal); border-color: var(--teal); }
+        .pv-done .pv-text { text-decoration: line-through; opacity: 0.55; }
+        .pv-text { flex: 1; font-size: 14px; color: var(--ink); word-break: break-word; }
+        .pv-flag { font-size: 16px; }
+        .pv-date { font-size: 11.5px; color: var(--ink-dim); white-space: nowrap; background: var(--surface-2); padding: 2px 8px; border-radius: 999px; }
+        .pv-late { background: rgba(255,93,143,0.15); color: #C2305F; font-weight: 700; }
+        .pv-x { background: none; border: none; color: var(--ink-dim); font-size: 20px; cursor: pointer; padding: 0 4px; line-height: 1; }
+        .pv-x:hover { color: var(--rust); }
+        .pv-add { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+        .pv-add input[type="text"] { flex: 1 1 160px; min-width: 0; background: var(--surface-2); border: 1px solid var(--line); border-radius: 12px; padding: 9px 11px; font-family: 'Nunito', sans-serif; font-size: 14px; color: var(--ink); }
+        .pv-add input[type="date"] { background: var(--surface-2); border: 1px solid var(--line); border-radius: 12px; padding: 8px 10px; font-family: 'Nunito', sans-serif; font-size: 13px; color: var(--ink); color-scheme: light; }
+        .pv-add .btn-secondary { padding: 8px 14px; white-space: nowrap; }
+        .pv-premium {
+          position: relative; border-radius: var(--card-radius); padding: 18px 16px; color: #4A2F00;
+          background: linear-gradient(135deg, #FFF3B0, #FFD54A 60%, #F0B429); box-shadow: var(--card-shadow);
+        }
+        .pv-premium h3 { font-family: 'Baloo 2', cursive; font-size: 17px; margin: 6px 0; }
+        .pv-premium p { font-size: 13.5px; line-height: 1.5; margin: 0 0 12px; }
+        .pv-premium-badge { display: inline-block; font-size: 11px; font-weight: 800; background: rgba(74,47,0,0.12); padding: 3px 10px; border-radius: 999px; }
+        .pv-delete { align-self: center; }
+        .pv-add[hidden], .pv-premium[hidden] { display: none; }
+        .pv-trash-banner { background: rgba(255,201,74,0.25); color: #6b4a00; border-radius: 14px; padding: 11px 14px; font-size: 13px; line-height: 1.45; font-weight: 700; }
+        .pv-trash-actions { display: flex; flex-direction: column; align-items: stretch; gap: 10px; }
+        .pv-trash-actions button { min-height: 44px; }
+        .pv input:disabled, .pv textarea:disabled, .pv select:disabled { opacity: 1; -webkit-text-fill-color: var(--ink); }
+        .pv-check:disabled { cursor: default; }
+        .trash-kind { font-size: 11px; font-weight: 800; background: var(--surface-2); color: var(--ink-dim); padding: 3px 10px; border-radius: 999px; white-space: nowrap; }
+        .trash-ms { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--ink); }
+        .trash-ms span { color: var(--ink-dim); font-variant-numeric: tabular-nums; margin-right: 4px; }
+        .trash-actions { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+        @media (max-width: 640px) {
+          .pv-stats { gap: 6px; }
+          .pv-stat b { font-size: 17px; }
+          .pv-title { font-size: 21px; }
+        }
+        /* ===== Übergänge & Mikro-Animationen ===== */
+        .tab-anim { animation: tab-in 0.5s cubic-bezier(0.2, 0.85, 0.25, 1) backwards; transform-origin: 50% 12%; transition: scale 0.45s cubic-bezier(0.2, 0.85, 0.25, 1), filter 0.45s ease, opacity 0.45s ease; }
+        @keyframes tab-in { from { opacity: 0; translate: calc(var(--dir, 1) * 44px) 0; scale: 0.97; filter: blur(5px); } to { opacity: 1; translate: 0 0; scale: 1; filter: blur(0); } }
+        .wrap.pv-open .tab-anim { scale: 0.94; opacity: 0.55; filter: blur(2px); }
+        @keyframes rise { from { opacity: 0; translate: 0 18px; } to { opacity: 1; translate: 0 0; } }
+        .project-card, .analysis-card, .pv-section, .pv-stat, .profile-card, .goals-question-block, .empty, .pv-premium {
+          animation: rise 0.45s cubic-bezier(0.2, 0.8, 0.25, 1) both;
+        }
+        :is(.project-list, .analysis-list, .profile-wrap, .goals-form, .pv-body) > :nth-child(2) { animation-delay: 55ms; }
+        :is(.project-list, .analysis-list, .profile-wrap, .goals-form, .pv-body) > :nth-child(3) { animation-delay: 110ms; }
+        :is(.project-list, .analysis-list, .profile-wrap, .goals-form, .pv-body) > :nth-child(4) { animation-delay: 165ms; }
+        :is(.project-list, .analysis-list, .profile-wrap, .goals-form, .pv-body) > :nth-child(5) { animation-delay: 220ms; }
+        :is(.project-list, .analysis-list, .profile-wrap, .goals-form, .pv-body) > :nth-child(6) { animation-delay: 275ms; }
+        :is(.project-list, .analysis-list, .profile-wrap, .goals-form, .pv-body) > :nth-child(7) { animation-delay: 330ms; }
+        :is(.project-list, .analysis-list, .profile-wrap, .goals-form, .pv-body) > :nth-child(8) { animation-delay: 385ms; }
+        :is(.project-list, .analysis-list, .profile-wrap, .goals-form, .pv-body) > :nth-child(9) { animation-delay: 440ms; }
+        .wrap .bubble-float {
+          animation: bubble-pop 1s cubic-bezier(0.3, 0.7, 0.4, 1) backwards; animation-delay: var(--d, 0s);
+          transition: filter 0.15s ease, box-shadow 0.15s ease, scale 0.2s cubic-bezier(0.34, 1.56, 0.64, 1),
+            width 0.8s cubic-bezier(0.34, 1.56, 0.64, 1), height 0.8s cubic-bezier(0.34, 1.56, 0.64, 1);
+        }
+        .wrap .bubble-float.bubble-gold { animation: bubble-pop 1s cubic-bezier(0.3, 0.7, 0.4, 1) backwards, gold-glow 2.6s ease-in-out infinite; animation-delay: var(--d, 0s), 0s; }
+        .wrap .bubble-float:active { scale: 1.09; filter: brightness(1.12); }
+        @keyframes bubble-pop {
+          0% { opacity: 0; scale: 0.1; rotate: -14deg; filter: blur(9px); }
+          42% { opacity: 1; scale: 1.24; rotate: 5deg; filter: blur(0); }
+          62% { scale: 0.88; rotate: -3deg; }
+          80% { scale: 1.06; rotate: 1deg; }
+          100% { opacity: 1; scale: 1; rotate: 0deg; filter: blur(0); }
+        }
+        .bubble-stage { animation: fade-in 0.5s ease both; }
+        .rocket-fig { animation: rocket-launch 1.1s cubic-bezier(0.2, 0.8, 0.2, 1) backwards; animation-delay: var(--d, 0s); }
+        .rocket-item:not(.rocket-gescheitert):not(.rocket-problem) .rocket-fig {
+          animation: rocket-launch 1.1s cubic-bezier(0.2, 0.8, 0.2, 1) backwards, rocket-sway 5.5s ease-in-out infinite;
+          animation-delay: var(--d, 0s), 0s;
+        }
+        @keyframes rocket-launch {
+          0% { opacity: 0; translate: 0 140px; scale: 0.5; }
+          55% { opacity: 1; translate: 0 -16px; scale: 1.08; }
+          80% { translate: 0 5px; scale: 0.98; }
+          100% { opacity: 1; translate: 0 0; scale: 1; }
+        }
+        @keyframes rocket-sway { 0%, 100% { rotate: -2.5deg; } 50% { rotate: 2.5deg; } }
+        .rocket-launching .rocket-fig { animation: rocket-takeoff 0.45s cubic-bezier(0.5, 0, 0.9, 0.4) forwards !important; }
+        .rocket-launching .rocket-flame { animation-duration: 0.06s; }
+        .rocket-launching .rocket-name, .rocket-launching .rocket-badge, .rocket-launching .rocket-meta { opacity: 0; transition: opacity 0.2s ease; }
+        @keyframes rocket-takeoff {
+          0% { translate: 0 0; scale: 1; }
+          22% { translate: 0 8px; scale: 1.03; }
+          100% { translate: 0 -280px; scale: 0.85; opacity: 0; }
+        }
+        .rocket-item:active .rocket-fig { scale: 0.94; }
+        .rocket-halo { transform-box: fill-box; transform-origin: center; animation: halo-pulse 2.6s ease-in-out infinite; }
+        @keyframes halo-pulse { 0%, 100% { opacity: 0.55; transform: scale(0.92); } 50% { opacity: 1; transform: scale(1.12); } }
+        .smoke { opacity: 0; transform-box: fill-box; transform-origin: center; animation: smoke-rise 1.9s ease-out infinite; }
+        .smoke.s2 { animation-delay: 0.6s; }
+        .smoke.s3 { animation-delay: 1.2s; }
+        @keyframes smoke-rise { 0% { opacity: 0.5; transform: translateY(0) scale(0.5); } 100% { opacity: 0; transform: translateY(52px) scale(2.3); } }
+        .rocket-sky { position: relative; }
+        .rocket-row { position: relative; z-index: 1; }
+        .rocket-sky::before {
+          content: ""; position: absolute; inset: 0; pointer-events: none;
+          background:
+            radial-gradient(2.5px 2.5px at 22% 30%, #fff 50%, transparent 52%),
+            radial-gradient(2px 2px at 74% 16%, #fff 50%, transparent 52%),
+            radial-gradient(2.5px 2.5px at 90% 52%, #fff 50%, transparent 52%),
+            radial-gradient(2px 2px at 8% 70%, #fff 50%, transparent 52%),
+            radial-gradient(2px 2px at 58% 84%, #fff 50%, transparent 52%);
+          animation: star-twinkle 3.2s ease-in-out infinite alternate;
+        }
+        .rocket-sky::after {
+          content: ""; position: absolute; top: 6%; right: 4%; width: 120px; height: 2px; pointer-events: none; opacity: 0;
+          background: linear-gradient(270deg, rgba(255,255,255,0.95), transparent);
+          animation: shooting-star 8s linear 2.5s infinite;
+        }
+        @keyframes star-twinkle { from { opacity: 0.35; } to { opacity: 1; } }
+        @keyframes shooting-star {
+          0% { opacity: 0; transform: translate(0, 0) rotate(-35deg); }
+          2% { opacity: 1; }
+          10% { opacity: 0; transform: translate(-380px, 250px) rotate(-35deg); }
+          100% { opacity: 0; transform: translate(-380px, 250px) rotate(-35deg); }
+        }
+        .modal-backdrop, .consent-backdrop { animation: fade-in 0.22s ease both; }
+        @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
+        .modal { animation: modal-in 0.34s cubic-bezier(0.2, 0.9, 0.3, 1.15) both; }
+        @keyframes modal-in { from { opacity: 0; translate: 0 26px; scale: 0.95; } to { opacity: 1; translate: 0 0; scale: 1; } }
+        .consent-sheet { animation: sheet-up 0.42s cubic-bezier(0.2, 0.9, 0.3, 1) both; }
+        @keyframes sheet-up { from { translate: 0 60px; opacity: 0; } to { translate: 0 0; opacity: 1; } }
+        .onboarding-card { animation: onb-in 0.45s cubic-bezier(0.2, 0.85, 0.25, 1) both; }
+        @keyframes onb-in { from { opacity: 0; translate: 26px 0; } to { opacity: 1; translate: 0 0; } }
+        .pv { animation: pv-in 0.55s cubic-bezier(0.18, 0.9, 0.25, 1) both; border-radius: 0; }
+        .pv.pv-closing { animation: pv-out 0.26s cubic-bezier(0.5, 0, 0.9, 0.5) both; }
+        @keyframes pv-in { from { translate: 0 100%; border-radius: 28px; } to { translate: 0 0; border-radius: 0; } }
+        @keyframes pv-out { from { translate: 0 0; } to { translate: 0 100%; } }
+        .coming-soon-toast { animation: toast-in 0.32s cubic-bezier(0.2, 0.9, 0.3, 1.25) both; }
+        @keyframes toast-in { from { opacity: 0; translate: 0 16px; scale: 0.9; } to { opacity: 1; translate: 0 0; scale: 1; } }
+        .nav-track { position: relative; display: flex; width: 100%; }
+        .nav-pill {
+          position: absolute; top: 0; bottom: 0; left: 0; width: calc(100% / 6); pointer-events: none;
+          transform: translateX(calc(var(--i, 0) * 100%));
+          transition: transform 0.55s cubic-bezier(0.34, 1.4, 0.5, 1);
+        }
+        .nav-pill::before { content: ""; position: absolute; inset: 0 3px; background: var(--surface-2); border-radius: 16px; box-shadow: inset 0 1px 0 rgba(255,255,255,0.8); }
+        .wrap .nav-item { flex: 1 1 0; position: relative; z-index: 1; min-width: 0; transition: opacity 0.3s ease, color 0.3s ease; }
+        .wrap .nav-item-active { background: none; }
+        .nav-item-active .nav-icon { animation: nav-pop 0.6s cubic-bezier(0.34, 1.8, 0.5, 1); }
+        @keyframes nav-pop { 0% { scale: 0.6; translate: 0 6px; } 55% { scale: 1.25; translate: 0 -5px; } 100% { scale: 1; translate: 0 0; } }
+        .wrap button:not(:disabled) { transition: transform 0.12s ease, background-color 0.2s ease, color 0.2s ease, box-shadow 0.2s ease, opacity 0.2s ease; }
+        .wrap button:not(:disabled):active { transform: scale(0.95); }
+        .chip { transition: background-color 0.2s ease, color 0.2s ease, box-shadow 0.2s ease; }
+        .pv-check { transition: background-color 0.2s ease, border-color 0.2s ease, transform 0.12s ease; }
+        .pv-done .pv-check { animation: check-pop 0.35s cubic-bezier(0.34, 1.56, 0.64, 1); }
+        @keyframes check-pop { from { scale: 0.6; } to { scale: 1; } }
+        .pv-text { transition: opacity 0.25s ease; }
+        @media (prefers-reduced-motion: reduce) {
+          .wrap *, .wrap *::before, .wrap *::after { animation-duration: 0.01ms !important; animation-delay: 0s !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+        }
         .project-card {
           background: var(--surface); border-radius: var(--card-radius); box-shadow: var(--card-shadow);
           padding: 18px 20px;
@@ -2127,6 +2551,15 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
         }
         .profile-info-row:last-child { border-bottom: none; }
         .profile-info-row b { color: var(--ink); font-weight: 700; }
+        .stepper { display: flex; align-items: center; gap: 10px; }
+        .step-btn {
+          width: 34px; height: 34px; border-radius: 50%; border: none; cursor: pointer;
+          background: var(--surface-2); color: var(--ink); font-size: 20px; font-weight: 700; line-height: 1;
+          font-family: 'Nunito', sans-serif; display: flex; align-items: center; justify-content: center;
+        }
+        .step-btn:active { background: var(--line); }
+        .step-val-btn { background: none; border: none; cursor: pointer; font-family: inherit; font-weight: 700; color: var(--ink); padding: 0; }
+        .step-val { min-width: 28px; text-align: center; font-size: 16px; }
         .profile-signout { align-self: center; }
 
         .bubble-stage {
@@ -2217,7 +2650,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
         .nav-label { font-size: 10.5px; font-weight: 700; }
 
         .coming-soon-toast {
-          position: fixed; left: 50%; bottom: 90px; transform: translateX(-50%);
+          max-width: min(92vw, 420px); text-align: center; position: fixed; left: 50%; bottom: 90px; transform: translateX(-50%);
           background: var(--navy); color: #fff; padding: 9px 18px; border-radius: 999px;
           font-family: 'Nunito', sans-serif; font-size: 13px; font-weight: 700;
           box-shadow: 0 8px 20px rgba(33,29,51,0.35); z-index: 45;
@@ -2231,7 +2664,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
           .account-chip { font-size: 10.5px; padding: 4px 8px; gap: 5px; }
           .signout-link { font-size: 10.5px; }
           .add-btn-round { width: 40px; height: 40px; font-size: 20px; }
-          .nav-item { padding: 6px 9px; }
+          .nav-item { padding: 6px 5px; }
           .nav-label { font-size: 10px; }
           .analysis-cols { grid-template-columns: 1fr; gap: 0; }
 
@@ -2290,7 +2723,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
 
       {needsOnboarding && (
         <div className="onboarding-screen">
-          <div className="onboarding-card">
+          <div className="onboarding-card" key={onboardStep}>
             <div className="onboarding-progress">
               {onboardSteps.map((_, i) => (
                 <span key={i} className={`onboarding-dot ${i === onboardStep ? "onboarding-dot-active" : ""} ${i < onboardStep ? "onboarding-dot-done" : ""}`}></span>
@@ -2336,6 +2769,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
 
       {!needsOnboarding && (
       <>
+      <div key={activeTab} className="tab-anim" style={{ "--dir": tabDir }}>
       {activeTab === "ideen" && (
       <>
       <div className="header">
@@ -2406,7 +2840,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
             onPointerMove={handleStageMouseMove}
             onPointerLeave={handleStageMouseLeave}
           >
-            {filtered.map((idea) => {
+            {filtered.map((idea, bIdx) => {
               const score = computeScore(idea);
               const st = STATUS[idea.status];
               const size = bubbleSizeById[idea.id] || 90;
@@ -2421,6 +2855,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
                   className={`bubble-float${stale ? " bubble-stale" : ""}${isTop ? " bubble-gold" : ""}`}
                   onPointerDown={(e) => handleBubblePointerDown(e, idea)}
                   style={{
+                    "--d": `${Math.min(bIdx, 14) * 70}ms`,
                     width: size,
                     height: size,
                     color: fg,
@@ -2553,9 +2988,13 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
                   return (
                     <div
                       key={p.id}
-                      className={`rocket-item rocket-${p.status}`}
-                      style={{ animationDelay: `${(idx % 5) * -0.7}s` }}
-                      onClick={() => openProjectEdit(p)}
+                      className={`rocket-item rocket-${p.status}${launchingId === p.id ? " rocket-launching" : ""}`}
+                      style={{ animationDelay: `${(idx % 5) * -0.7}s`, "--d": `${Math.min(idx, 10) * 90}ms` }}
+                      onClick={() => {
+                        if (p.status === "gescheitert" || launchingId) { openProjectEdit(p); return; }
+                        setLaunchingId(p.id);
+                        setTimeout(() => { openProjectEdit(p); setLaunchingId(null); }, 430);
+                      }}
                       title="Projekt öffnen"
                     >
                       <div className="rocket-fig" style={{ width: h * 0.62, height: h * 1.1 }}>
@@ -2568,6 +3007,73 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
                   );
                 })}
               </div>
+            </div>
+          )}
+        </>
+      )}
+
+      {activeTab === "papierkorb" && (
+        <>
+          <div className="header">
+            <div>
+              <h1 className="title">Papierkorb</h1>
+              <p className="subtitle">Gelöschte Ideen und Projekte lagern hier mit allen Infos. Du kannst sie reaktivieren, aber nichts mehr ändern.</p>
+            </div>
+          </div>
+
+          {trash.length === 0 ? (
+            <div className="empty">
+              <div className="title2">Papierkorb ist leer</div>
+              <p>Gelöschte Ideen und Projekte landen hier und können jederzeit zurückgeholt werden.</p>
+            </div>
+          ) : (
+            <div className="project-list">
+              {[...trash].sort((a, b) => (b.deletedAt || 0) - (a.deletedAt || 0)).map((p) => {
+                const isIdea = (p.kind || "project") === "idea";
+                const st = isIdea ? (STATUS[p.status] || STATUS.idee) : (PROJECT_STATUS[p.status] || PROJECT_STATUS.aktiv);
+                const armed = trashConfirmId === p.id;
+                const ms = [...(p.milestones || [])].sort((x, y) => new Date(x.date) - new Date(y.date));
+                return (
+                  <div className="project-card" key={p.id}>
+                    <div className="project-card-top">
+                      <span className="status-avatar" style={{ background: `${st.color}33` }}>{st.icon}</span>
+                      <div className="project-card-title" onClick={isIdea ? undefined : () => openProjectEdit(p)}>{p.title}</div>
+                      <span className="trash-kind">{isIdea ? "💡 Idee" : "🚀 Projekt"}</span>
+                    </div>
+                    {p.description && <p className="project-card-desc">{p.description}</p>}
+                    {isIdea ? (
+                      <>
+                        <div className="project-card-meta">
+                          <span>Potenzial {p.impact}</span>
+                          <span>Aufwand {p.effort}</span>
+                          <span>Überzeugung {p.confidence}</span>
+                          <span>Status: {st.label}</span>
+                        </div>
+                        {ms.length > 0 && (
+                          <ul className="trash-ms">
+                            {ms.map((m) => <li key={m.id}><span>{formatMilestoneDate(m.date)}</span> {m.text}</li>)}
+                          </ul>
+                        )}
+                        <div className="project-card-meta"><span>Gelöscht am {p.deletedAt ? new Date(p.deletedAt).toLocaleDateString("de-DE") : "–"}</span></div>
+                      </>
+                    ) : (
+                      <div className="project-card-meta">
+                        <span>Gelöscht am {p.deletedAt ? new Date(p.deletedAt).toLocaleDateString("de-DE") : "–"}</span>
+                        <span>🏁 {(p.milestones || []).length}</span>
+                        <span>🎯 {(p.goals || []).length}</span>
+                        <span>✅ {(p.todos || []).length}</span>
+                      </div>
+                    )}
+                    <div className="trash-actions">
+                      {!isIdea && <button className="btn-secondary" onClick={() => openProjectEdit(p)}>Ansehen</button>}
+                      <button className="btn-primary" onClick={() => restoreItem(p)}>♻️ Reaktivieren</button>
+                      <button className={`btn-danger ${armed ? "btn-danger-confirm" : ""}`} onClick={() => purgeFromList(p)}>
+                        {armed ? "Wirklich endgültig?" : "Endgültig löschen"}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           )}
         </>
@@ -2750,11 +3256,29 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
 
             <div className="profile-card profile-info">
               <div className="profile-info-row">
-                <span>💡 Ideen</span><b>{ideas.length}</b>
+                <span>💡 Ideen</span><b>{ideas.length}{settings.maxIdeas > 0 ? ` / ${settings.maxIdeas}` : ""}</b>
               </div>
               <div className="profile-info-row">
-                <span>🏆 Projekte</span><b>{projects.length}</b>
+                <span>🏆 Projekte</span><b>{projects.length}{settings.maxProjects > 0 ? ` / ${settings.maxProjects}` : ""}</b>
               </div>
+            </div>
+
+            <div className="profile-card profile-info">
+              {[["maxIdeas", "💡 Max. Ideen"], ["maxProjects", "🏆 Max. Projekte"]].map(([key, label]) => (
+                <div className="profile-info-row" key={key}>
+                  <span>{label}</span>
+                  <div className="stepper">
+                    <button className="step-btn" onClick={() => changeLimit(key, -1)} aria-label="weniger">−</button>
+                    {settings[key] > 0 ? (
+                      <button className="step-val step-val-btn" title="Auf unbegrenzt stellen" onClick={() => persistSettings({ ...settings, [key]: 0 })}>{settings[key]}</button>
+                    ) : (
+                      <b className="step-val">∞</b>
+                    )}
+                    <button className="step-btn" onClick={() => changeLimit(key, 1)} aria-label="mehr">+</button>
+                  </div>
+                </div>
+              ))}
+              <div className="profile-hint">Begrenzt, wie viele Ideen und Projekte du anlegen kannst. ∞ = unbegrenzt. Tippe auf die Zahl, um wieder auf ∞ zu stellen. Das Limit kann nicht unter die vorhandene Anzahl gesenkt werden.</div>
             </div>
 
             <div className="profile-card profile-info">
@@ -2808,6 +3332,8 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
           </div>
         </>
       )}
+
+      </div>
 
       {showForm && (
         <div className="modal-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) setShowForm(false); }}>
@@ -2961,18 +3487,13 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
                   🏆 Zum Projekt machen
                 </button>
               )}
-              {editTarget === "project" && (
-                <button className="btn-project" onClick={demoteToIdeaFromModal} title="Dieses Projekt zurück zu den Ideen verschieben">
-                  ↩️ Zurück zu Ideen
-                </button>
-              )}
               {editId && (
                 <button
                   className={`btn-danger ${confirmDelete ? "btn-danger-confirm" : ""}`}
                   onClick={deleteFromModal}
                   title={editTarget === "project" ? "Dieses Projekt löschen" : "Diese Idee löschen"}
                 >
-                  {confirmDelete ? "Wirklich löschen?" : "🗑️ Löschen"}
+                  {confirmDelete ? "In den Papierkorb?" : "🗑️ Löschen"}
                 </button>
               )}
             </div>
@@ -2980,9 +3501,144 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
         </div>
       )}
 
+      {openProjectId && (() => {
+        const inTrash = !projects.some((x) => x.id === openProjectId);
+        const p = projects.find((x) => x.id === openProjectId) || trash.find((x) => x.id === openProjectId);
+        if (!p) return null;
+        const st = PROJECT_STATUS[p.status] || PROJECT_STATUS.aktiv;
+        const todos = [...(p.todos || [])].sort((a, b) => (a.done - b.done) || String(a.due || "9999").localeCompare(String(b.due || "9999")));
+        const goals = p.goals || [];
+        const milestones = [...(p.milestones || [])].sort((a, b) => new Date(b.date) - new Date(a.date));
+        const today = new Date().toISOString().slice(0, 10);
+        const doneItems = todos.filter((t) => t.done).length + goals.filter((g) => g.done).length;
+        const totalItems = todos.length + goals.length;
+        const pct = totalItems ? Math.round((doneItems / totalItems) * 100) : 0;
+        const level = rocketLevel(p);
+        return (
+          <div className={`pv${pvClosing ? " pv-closing" : ""}`} role="dialog" aria-modal="true">
+            <div className="pv-top">
+              <button className="pv-back" onClick={() => closeProject()}>← Projekte</button>
+              <select
+                className="status-select pv-status"
+                disabled={inTrash}
+                value={p.status}
+                onChange={(e) => { updateProject(p.id, { status: e.target.value }); track("projekt_status_geaendert", { status: e.target.value }); }}
+                style={{ borderColor: st.color }}
+              >
+                {Object.entries(PROJECT_STATUS).map(([key, s2]) => (
+                  <option key={key} value={key}>{s2.icon} {s2.label}</option>
+                ))}
+              </select>
+            </div>
+            <div className="pv-body">
+              {inTrash && <div className="pv-trash-banner">🗑️ Dieses Projekt liegt im Papierkorb. Hier kannst du nichts mehr ändern — nur reaktivieren oder endgültig löschen.</div>}
+              <div className="pv-hero">
+                <div className="pv-rocket"><RocketSvg level={level} color={st.color} flying={p.status === "aktiv" || p.status === "problem"} uid={"pv" + p.id} /></div>
+                <div className="pv-hero-text">
+                  <input className="pv-title" value={pvTitle} onChange={(e) => setPvTitle(e.target.value)} onBlur={() => pvSaveText(p)} placeholder="Projektname" disabled={inTrash} />
+                  <div className="pv-level">{"⭐".repeat(level)} Stufe {level}</div>
+                </div>
+              </div>
+              <textarea
+                className="pv-desc" rows={2} disabled={inTrash} value={pvDesc} placeholder="Worum geht's in diesem Projekt?"
+                onChange={(e) => setPvDesc(e.target.value)} onBlur={() => pvSaveText(p)}
+              />
+
+              <div className="pv-stats">
+                <div className="pv-stat"><b>{totalItems ? pct + " %" : "–"}</b><span>Fortschritt</span></div>
+                <div className="pv-stat"><b>{todos.filter((t) => !t.done).length}</b><span>Offene To-dos</span></div>
+                <div className="pv-stat"><b>{goals.filter((g) => g.done).length}/{goals.length}</b><span>Ziele erreicht</span></div>
+                <div className="pv-stat"><b>{milestones.length}</b><span>Meilensteine</span></div>
+              </div>
+              <div className="pv-bar"><div className="pv-bar-fill" style={{ width: pct + "%", background: st.color }}></div></div>
+
+              <section className="pv-section">
+                <h3>🎯 Projektziele</h3>
+                {goals.length === 0 && <p className="pv-empty">Noch keine Ziele. Was soll dieses Projekt erreichen?</p>}
+                {goals.map((g) => (
+                  <div className={`pv-item${g.done ? " pv-done" : ""}`} key={g.id}>
+                    <button className="pv-check" disabled={inTrash} onClick={() => pvToggleGoal(p, g.id)} aria-label="erledigt">{g.done ? "✓" : ""}</button>
+                    <span className="pv-text">{g.text}</span>
+                    {g.date && <span className={`pv-date${!g.done && g.date < today ? " pv-late" : ""}`}>{formatMilestoneDate(g.date)}</span>}
+                    {!inTrash && <button className="pv-x" onClick={() => pvRemoveGoal(p, g.id)} aria-label="Ziel löschen">×</button>}
+                  </div>
+                ))}
+                <div className="pv-add" hidden={inTrash}>
+                  <input type="text" value={pvGoalText} onChange={(e) => setPvGoalText(e.target.value)} placeholder="Neues Ziel, z. B. 10 zahlende Kunden"
+                    onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); pvAddGoal(p); } }} />
+                  <input type="date" value={pvGoalDate} onChange={(e) => setPvGoalDate(e.target.value)} aria-label="Zieldatum" />
+                  <button className="btn-secondary" onClick={() => pvAddGoal(p)}>+ Hinzufügen</button>
+                </div>
+              </section>
+
+              <section className="pv-section">
+                <h3>✅ To-dos</h3>
+                {todos.length === 0 && <p className="pv-empty">Noch keine To-dos. Was ist der nächste Schritt?</p>}
+                {todos.map((t) => (
+                  <div className={`pv-item${t.done ? " pv-done" : ""}`} key={t.id}>
+                    <button className="pv-check" disabled={inTrash} onClick={() => pvToggleTodo(p, t.id)} aria-label="erledigt">{t.done ? "✓" : ""}</button>
+                    <span className="pv-text">{t.text}</span>
+                    {t.due && <span className={`pv-date${!t.done && t.due < today ? " pv-late" : ""}`}>{formatMilestoneDate(t.due)}</span>}
+                    {!inTrash && <button className="pv-x" onClick={() => pvRemoveTodo(p, t.id)} aria-label="To-do löschen">×</button>}
+                  </div>
+                ))}
+                <div className="pv-add" hidden={inTrash}>
+                  <input type="text" value={pvTodoText} onChange={(e) => setPvTodoText(e.target.value)} placeholder="Neues To-do"
+                    onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); pvAddTodo(p); } }} />
+                  <input type="date" value={pvTodoDue} onChange={(e) => setPvTodoDue(e.target.value)} aria-label="Fällig am" />
+                  <button className="btn-secondary" onClick={() => pvAddTodo(p)}>+ Hinzufügen</button>
+                </div>
+              </section>
+
+              <section className="pv-section">
+                <h3>🏁 Meilensteine</h3>
+                {milestones.length === 0 && <p className="pv-empty">Noch keine Meilensteine. Trag ein, was du erreicht hast — die Rakete wächst mit.</p>}
+                {milestones.map((m) => (
+                  <div className="pv-item" key={m.id}>
+                    <span className="pv-flag">🏁</span>
+                    <span className="pv-text">{m.text}</span>
+                    <span className="pv-date">{formatMilestoneDate(m.date)}</span>
+                    {!inTrash && <button className="pv-x" onClick={() => pvRemoveMilestone(p, m.id)} aria-label="Meilenstein löschen">×</button>}
+                  </div>
+                ))}
+                <div className="pv-add" hidden={inTrash}>
+                  <input type="text" value={pvMsText} onChange={(e) => setPvMsText(e.target.value)} placeholder="Erreichter Meilenstein"
+                    onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); pvAddMilestone(p); } }} />
+                  <input type="date" value={pvMsDate} onChange={(e) => setPvMsDate(e.target.value)} aria-label="Datum" />
+                  <button className="btn-secondary" onClick={() => pvAddMilestone(p)}>+ Hinzufügen</button>
+                </div>
+              </section>
+
+              <section className="pv-premium" hidden={inTrash}>
+                <div className="pv-premium-badge">⭐ Premium</div>
+                <h3>🤖 KI-Projektbegleiter</h3>
+                <p>Bekomme Tipps zu deinem nächsten Schritt und lass dich Schritt für Schritt durch dein Projekt führen. Kommt bald.</p>
+                <button className="btn-secondary" disabled>Bald verfügbar</button>
+              </section>
+
+              {inTrash ? (
+                <div className="pv-trash-actions">
+                  <button className="btn-primary" onClick={() => restoreProject(p)}>♻️ Als Projekt reaktivieren</button>
+                  <button className={`btn-danger ${pvConfirm ? "btn-danger-confirm" : ""}`} onClick={() => purgeProject(p)}>
+                    {pvConfirm ? "Wirklich endgültig löschen?" : "Endgültig löschen"}
+                  </button>
+                </div>
+              ) : (
+                <button className={`btn-danger pv-delete ${pvConfirm ? "btn-danger-confirm" : ""}`} onClick={() => pvDelete(p)}>
+                  {pvConfirm ? "In den Papierkorb legen?" : "🗑️ In den Papierkorb"}
+                </button>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
+
       {comingSoonMsg && <div className="coming-soon-toast">{comingSoonMsg}</div>}
 
       <nav className="bottom-nav">
+        <div className="nav-track">
+        <span className="nav-pill" style={{ "--i": tabIdx }}></span>
         <button
           className={`nav-item ${activeTab === "ideen" ? "nav-item-active" : ""}`}
           onClick={() => setActiveTab("ideen")}
@@ -2996,6 +3652,13 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
         >
           <span className="nav-icon">🏆</span>
           <span className="nav-label">Projekte</span>
+        </button>
+        <button
+          className={`nav-item ${activeTab === "papierkorb" ? "nav-item-active" : ""}`}
+          onClick={() => setActiveTab("papierkorb")}
+        >
+          <span className="nav-icon">🗑️</span>
+          <span className="nav-label">Papierkorb</span>
         </button>
         <button
           className={`nav-item ${activeTab === "analyse" ? "nav-item-active" : ""}`}
@@ -3018,6 +3681,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
           <span className="nav-icon">👤</span>
           <span className="nav-label">Profil</span>
         </button>
+        </div>
       </nav>
       </>
       )}
