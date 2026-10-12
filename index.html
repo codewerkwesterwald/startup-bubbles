@@ -141,7 +141,7 @@
 
 <script>
   // ===== APP-VERSION — bei jedem Update erhöhen =====
-  window.APP_VERSION = "1.9.0";
+  window.APP_VERSION = "1.9.6";
   // URL des KI-Proxys (Cloudflare Worker) hier eintragen, z. B. "https://startup-bubbles-ki.DEINNAME.workers.dev"
   window.AI_ENDPOINT = "";
   window.APP_BUILD = "05.10.2026";
@@ -359,7 +359,7 @@
 </script>
 
 <script type="text/babel" data-presets="react">
-const { useState, useEffect, useRef } = React;
+const { useState, useEffect, useLayoutEffect, useRef } = React;
 
 const STATUS = {
   idee: { label: "Idee", color: "#9B8AE0", icon: "💡", text: "#fff" },
@@ -824,6 +824,20 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
   const comingSoonTimeoutRef = useRef(null);
   const confirmDeleteTimeoutRef = useRef(null);
   const [launchingId, setLaunchingId] = useState(null);
+  const [stageReady, setStageReady] = useState(false); // Bubbles erst zeigen, wenn die Fläche gemessen ist
+  // Zufällige Aufpop-Zeitpunkte: pro Tab-Besuch neu gewürfelt, innerhalb des Besuchs stabil
+  const popDelaysRef = useRef({});
+  const freezeUntilRef = useRef(0);
+  const popTabRef = useRef(null);
+  if (popTabRef.current !== activeTab) { popTabRef.current = activeTab; popDelaysRef.current = {}; }
+  function popDelay(id) {
+    const m = popDelaysRef.current;
+    if (m[id] == null) {
+      m[id] = Math.round(60 + Math.random() * 1100);
+      freezeUntilRef.current = Math.max(freezeUntilRef.current, performance.now() + m[id] + 450);
+    } // zufällig, auch mehrere gleichzeitig
+    return m[id] + "ms";
+  }
   // Richtung des Tab-Wechsels (Slide nach links/rechts je nach Position in der Leiste)
   const prevTabIdxRef = useRef(0);
   const tabIdx = Math.max(0, TAB_ORDER.indexOf(activeTab));
@@ -1623,7 +1637,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
   }
 
   // Sync simulation entries with the current filtered idea list (add/remove/resize)
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (viewMode !== "bubbles") return;
     const bounds = getStageBounds();
     const currentIds = new Set(filtered.map((i) => i.id));
@@ -1657,7 +1671,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
       }
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bubbleKey, viewMode, stageSize]);
+  }, [bubbleKey, viewMode, stageSize, stageReady]);
 
   // Stage-Größe aktuell halten (Fenster-Resize, Bildschirmdrehung, Sidebar etc.),
   // damit die Bubble-Größen immer zur tatsächlich verfügbaren Fläche passen.
@@ -1742,6 +1756,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
       const rect = el.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0) {
         setStageSize({ width: rect.width, height: rect.height });
+        setStageReady(true);
       }
     }
     updateStageSize();
@@ -1754,6 +1769,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
     return () => {
       ro.disconnect();
       window.removeEventListener("resize", updateStageSize);
+      setStageReady(false);
     };
   }, [hasBubbleStage]);
 
@@ -1761,6 +1777,8 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
   useEffect(() => {
     if (viewMode !== "bubbles") return;
     function tick() {
+      // Während die Bubbles aufpoppen, stehen sie still (keine Drift/Kollision)
+      if (performance.now() < freezeUntilRef.current) { rafRef.current = requestAnimationFrame(tick); return; }
       const bounds = getStageBounds();
       const items = Object.values(simRef.current);
       // Kollisionen zwischen Bubbles — eine gezogene Bubble hat "unendliche Masse"
@@ -2259,9 +2277,9 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
           .pv-title { font-size: 21px; }
         }
         /* ===== Übergänge & Mikro-Animationen ===== */
-        .tab-anim { animation: tab-in 0.5s cubic-bezier(0.2, 0.85, 0.25, 1) backwards; transform-origin: 50% 12%; transition: scale 0.45s cubic-bezier(0.2, 0.85, 0.25, 1), filter 0.45s ease, opacity 0.45s ease; }
-        @keyframes tab-in { from { opacity: 0; translate: calc(var(--dir, 1) * 44px) 0; scale: 0.97; filter: blur(5px); } to { opacity: 1; translate: 0 0; scale: 1; filter: blur(0); } }
-        .wrap.pv-open .tab-anim { scale: 0.94; opacity: 0.55; filter: blur(2px); }
+        .tab-anim { animation: tab-in 0.5s cubic-bezier(0.2, 0.85, 0.25, 1) backwards; transform-origin: 50% 12%; transition: scale 0.4s ease, opacity 0.4s ease; }
+        @keyframes tab-in { from { opacity: 0; translate: calc(var(--dir, 1) * 36px) 0; } to { opacity: 1; translate: 0 0; } }
+        .wrap.pv-open .tab-anim { scale: 0.95; opacity: 0.6; }
         @keyframes rise { from { opacity: 0; translate: 0 18px; } to { opacity: 1; translate: 0 0; } }
         .project-card, .analysis-card, .pv-section, .pv-stat, .profile-card, .goals-question-block, .empty, .pv-premium {
           animation: rise 0.45s cubic-bezier(0.2, 0.8, 0.25, 1) both;
@@ -2274,20 +2292,22 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
         :is(.project-list, .analysis-list, .profile-wrap, .goals-form, .pv-body) > :nth-child(7) { animation-delay: 330ms; }
         :is(.project-list, .analysis-list, .profile-wrap, .goals-form, .pv-body) > :nth-child(8) { animation-delay: 385ms; }
         :is(.project-list, .analysis-list, .profile-wrap, .goals-form, .pv-body) > :nth-child(9) { animation-delay: 440ms; }
+        /* Bubbles steigen sanft auf und werden sichtbar — leicht und günstig zu rendern */
         .wrap .bubble-float {
-          animation: bubble-pop 1s cubic-bezier(0.3, 0.7, 0.4, 1) backwards; animation-delay: var(--d, 0s);
-          transition: filter 0.15s ease, box-shadow 0.15s ease, scale 0.2s cubic-bezier(0.34, 1.56, 0.64, 1),
-            width 0.8s cubic-bezier(0.34, 1.56, 0.64, 1), height 0.8s cubic-bezier(0.34, 1.56, 0.64, 1);
+          animation: bubble-pop 0.3s cubic-bezier(0.34, 1.7, 0.64, 1) backwards; animation-delay: var(--d, 0s);
+          transition: filter 0.15s ease, scale 0.18s ease, width 0.4s ease, height 0.4s ease;
         }
-        .wrap .bubble-float.bubble-gold { animation: bubble-pop 1s cubic-bezier(0.3, 0.7, 0.4, 1) backwards, gold-glow 2.6s ease-in-out infinite; animation-delay: var(--d, 0s), 0s; }
-        .wrap .bubble-float:active { scale: 1.09; filter: brightness(1.12); }
-        @keyframes bubble-pop {
-          0% { opacity: 0; scale: 0.1; rotate: -14deg; filter: blur(9px); }
-          42% { opacity: 1; scale: 1.24; rotate: 5deg; filter: blur(0); }
-          62% { scale: 0.88; rotate: -3deg; }
-          80% { scale: 1.06; rotate: 1deg; }
-          100% { opacity: 1; scale: 1; rotate: 0deg; filter: blur(0); }
+        .wrap .bubble-float.bubble-gold {
+          animation: bubble-pop 0.3s cubic-bezier(0.34, 1.7, 0.64, 1) backwards; animation-delay: var(--d, 0s);
+          box-shadow: 0 14px 26px -8px rgba(240,180,20,0.7), 0 0 18px 4px rgba(255,205,60,0.5), inset 0 3px 6px rgba(255,255,255,0.6), inset 0 -8px 12px rgba(120,70,0,0.25) !important;
         }
+        .wrap .bubble-float:active { scale: 1.05; }
+        @keyframes bubble-pop { from { opacity: 0; scale: 0.15; } 40% { opacity: 1; } to { opacity: 1; scale: 1; } }
+        .bubble-ring {
+          position: absolute; inset: 0; border-radius: 50%; border: 2px solid rgba(255,255,255,0.9); pointer-events: none; opacity: 0;
+          animation: ring-burst 0.4s ease-out backwards; animation-delay: calc(var(--d, 0s) + 0.08s);
+        }
+        @keyframes ring-burst { from { opacity: 0.9; scale: 0.92; } to { opacity: 0; scale: 1.5; } }
         .bubble-stage { animation: fade-in 0.5s ease both; }
         .rocket-fig { animation: rocket-launch 1.1s cubic-bezier(0.2, 0.8, 0.2, 1) backwards; animation-delay: var(--d, 0s); }
         .rocket-item:not(.rocket-gescheitert):not(.rocket-problem) .rocket-fig {
@@ -2840,7 +2860,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
             onPointerMove={handleStageMouseMove}
             onPointerLeave={handleStageMouseLeave}
           >
-            {filtered.map((idea, bIdx) => {
+            {stageReady && filtered.map((idea, bIdx) => {
               const score = computeScore(idea);
               const st = STATUS[idea.status];
               const size = bubbleSizeById[idea.id] || 90;
@@ -2851,11 +2871,15 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
               return (
                 <div
                   key={idea.id}
-                  ref={(el) => { nodeRefs.current[idea.id] = el; }}
+                  ref={(el) => {
+                    nodeRefs.current[idea.id] = el;
+                    const q = simRef.current[idea.id];
+                    if (el && q) el.style.transform = `translate(${q.x - q.r}px, ${q.y - q.r}px)`;
+                  }}
                   className={`bubble-float${stale ? " bubble-stale" : ""}${isTop ? " bubble-gold" : ""}`}
                   onPointerDown={(e) => handleBubblePointerDown(e, idea)}
                   style={{
-                    "--d": `${Math.min(bIdx, 14) * 70}ms`,
+                    "--d": popDelay(idea.id),
                     width: size,
                     height: size,
                     color: fg,
@@ -2867,6 +2891,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
                   }}
                   title={`${idea.description || idea.title}${stale ? " — seit über einer Woche kein Meilenstein" : ""}`}
                 >
+                  <span className="bubble-ring"></span>
                   <div className="b-title" style={{ fontSize, textShadow: !isTop && st.text === "#fff" ? "0 1px 3px rgba(0,0,0,0.3)" : "0 1px 0 rgba(255,255,255,0.5)" }}>{idea.title}</div>
                   <div className="b-score" style={{ color: fg, textShadow: !isTop && st.text === "#fff" ? "0 1px 2px rgba(0,0,0,0.3)" : "0 1px 0 rgba(255,255,255,0.5)" }}>{isTop ? "👑 " : ""}{score.toFixed(1)}</div>
                   {recentMilestoneCount(idea) > 0 && (
