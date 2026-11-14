@@ -141,10 +141,10 @@
 
 <script>
   // ===== APP-VERSION — bei jedem Update erhöhen =====
-  window.APP_VERSION = "1.9.6";
+  window.APP_VERSION = "1.12.3";
   // URL des KI-Proxys (Cloudflare Worker) hier eintragen, z. B. "https://startup-bubbles-ki.DEINNAME.workers.dev"
   window.AI_ENDPOINT = "";
-  window.APP_BUILD = "05.10.2026";
+  window.APP_BUILD = "14.11.2026";
   // Übergang Startseite -> App (Zoom in die Bubbles)
   window.__enterApp = function () {
     var gate = document.getElementById("login-gate");
@@ -397,6 +397,22 @@ function rocketHeight(p) {
   return 92 + Math.min((p.milestones || []).length, 12) * 10; // 92–212 px
 }
 
+// ===== Raketen-Alarm: lange nichts eingetragen -> Rakete blinkt und taumelt =====
+const ROCKET_ALARM_MS = 7 * 24 * 60 * 60 * 1000; // nach 7 Tagen ohne Eintrag
+function projectActivityTime(p) {
+  const times = [p.lastActivity, p.promotedAt, p.createdAt];
+  (p.milestones || []).forEach((m) => times.push(new Date(`${m.date}T00:00:00`).getTime()));
+  const valid = times.filter((t) => typeof t === "number" && !isNaN(t));
+  return valid.length ? Math.max(...valid) : Date.now();
+}
+function rocketIdleDays(p) {
+  return Math.floor((Date.now() - projectActivityTime(p)) / (24 * 60 * 60 * 1000));
+}
+function isRocketInDanger(p) {
+  if (!p || (p.status !== "aktiv" && p.status !== "problem")) return false;
+  return Date.now() - projectActivityTime(p) > ROCKET_ALARM_MS;
+}
+
 function RocketSvg({ level, color, flying, uid }) {
   const gold = level >= 5;
   const body = gold ? `url(#rb${uid})` : "#F6F2FF";
@@ -524,6 +540,18 @@ const GOAL_QUESTIONS = [
       { value: ">1y", label: "Über 1 Jahr" },
     ],
   },
+  {
+    key: "startCapital",
+    question: "Wie viel Startkapital steht dir zur Verfügung?",
+    type: "single",
+    options: [
+      { value: "0", label: "Keins / fast keins" },
+      { value: "<1000", label: "Unter 1.000 €" },
+      { value: "1000-5000", label: "1.000 – 5.000 €" },
+      { value: "5000-20000", label: "5.000 – 20.000 €" },
+      { value: ">20000", label: "Über 20.000 €" },
+    ],
+  },
 ];
 
 // Onboarding = Einwilligung (erste Frage) + Ziele-Fragen. Der Ziele-Tab nutzt weiter nur GOAL_QUESTIONS.
@@ -540,7 +568,7 @@ const CONSENT_STEP = {
 const ONBOARD_STEPS = [CONSENT_STEP, ...GOAL_QUESTIONS];
 
 function emptyGoals() {
-  return { ideaType: "", monthlyIncome: "", industries: [], timeframe: "", onboarded: false };
+  return { ideaType: "", monthlyIncome: "", industries: [], timeframe: "", startCapital: "", onboarded: false };
 }
 const TAB_ORDER = ["ideen", "projekte", "papierkorb", "analyse", "ziele", "profil"];
 const TOP_SCORER_PROJECT_MS = 28 * 24 * 60 * 60 * 1000; // 4 Wochen durchgehend Topscorer
@@ -649,6 +677,7 @@ function goalsToText(g) {
     "- Angestrebter monatlicher Verdienst: " + (goalLabel("monthlyIncome", g.monthlyIncome) || none),
     "- Bevorzugte Branchen: " + (inds.length ? inds.join(", ") : none),
     "- Zeitrahmen: " + (goalLabel("timeframe", g.timeframe) || none),
+    "- Verfügbares Startkapital: " + (goalLabel("startCapital", g.startCapital) || none),
   ].join("\n");
 }
 
@@ -657,7 +686,7 @@ function analysisInputKey(idea, g) {
   return [
     idea.title, idea.description, idea.impact, idea.effort, idea.confidence,
     (idea.milestones || []).length,
-    g ? JSON.stringify([g.ideaType, g.monthlyIncome, g.industries, g.timeframe]) : "",
+    g ? JSON.stringify([g.ideaType, g.monthlyIncome, g.industries, g.timeframe, ...(g.startCapital ? [g.startCapital] : [])]) : "",
   ].join("|");
 }
 
@@ -768,9 +797,9 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
   const [pvClosing, setPvClosing] = useState(false);
   const [pvTitle, setPvTitle] = useState("");
   const [pvDesc, setPvDesc] = useState("");
-  const [pvTodoText, setPvTodoText] = useState("");
-  const [pvTodoDue, setPvTodoDue] = useState("");
   const [pvGoalText, setPvGoalText] = useState("");
+  const [goalDrag, setGoalDrag] = useState(null); // { pid, dragId, order } während des Ziehens
+  const goalDragRef = useRef(null);
   const [pvGoalDate, setPvGoalDate] = useState("");
   const [pvMsText, setPvMsText] = useState("");
   const [pvMsDate, setPvMsDate] = useState(() => new Date().toISOString().slice(0, 10));
@@ -864,7 +893,10 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
       try {
         const resP = await window.storage.get(PROJECTS_STORAGE_KEY, false);
         if (resP && resP.value) {
-          setProjects(JSON.parse(resP.value).map(normalizeProject));
+          const loadedProjects = JSON.parse(resP.value).map(normalizeProject);
+          setProjects(loadedProjects);
+          // Sobald es ein Projekt gibt, ist die Projektansicht die Startseite
+          if (loadedProjects.length > 0) setActiveTab("projekte");
         }
       } catch (e) {
         // noch keine Projekte vorhanden
@@ -1122,7 +1154,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
     setOpenProjectId(project.id);
     setPvTitle(project.title || "");
     setPvDesc(project.description || "");
-    setPvTodoText(""); setPvTodoDue(""); setPvGoalText(""); setPvGoalDate(""); setPvMsText("");
+    setPvGoalText(""); setPvGoalDate(""); setPvMsText("");
     setPvMsDate(new Date().toISOString().slice(0, 10));
     setPvConfirm(false);
     track("projekt_geoeffnet");
@@ -1140,7 +1172,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
   }
 
   function updateProject(id, patch) {
-    persistProjects(projects.map((p) => (p.id === id ? { ...p, ...patch } : p)));
+    persistProjects(projects.map((p) => (p.id === id ? { ...p, ...patch, lastActivity: Date.now() } : p)));
   }
 
   function pvSaveText(p) {
@@ -1149,20 +1181,6 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
     if (!pvTitle.trim()) setPvTitle(p.title);
   }
 
-  function pvAddTodo(p) {
-    if (!pvTodoText.trim()) return;
-    const t = { id: uid(), text: pvTodoText.trim(), done: false, due: pvTodoDue || "" };
-    updateProject(p.id, { todos: [...(p.todos || []), t] });
-    setPvTodoText(""); setPvTodoDue("");
-    track("todo_hinzugefuegt");
-  }
-  function pvToggleTodo(p, id) {
-    updateProject(p.id, { todos: (p.todos || []).map((t) => (t.id === id ? { ...t, done: !t.done } : t)) });
-    track("todo_umgeschaltet");
-  }
-  function pvRemoveTodo(p, id) {
-    updateProject(p.id, { todos: (p.todos || []).filter((t) => t.id !== id) });
-  }
   function pvAddGoal(p) {
     if (!pvGoalText.trim()) return;
     const g = { id: uid(), text: pvGoalText.trim(), done: false, date: pvGoalDate || "" };
@@ -1171,8 +1189,93 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
     track("projektziel_hinzugefuegt");
   }
   function pvToggleGoal(p, id) {
-    updateProject(p.id, { goals: (p.goals || []).map((g) => (g.id === id ? { ...g, done: !g.done } : g)) });
+    const goal = (p.goals || []).find((g) => g.id === id);
+    if (!goal) return;
+    const nowDone = !goal.done;
+    const d = new Date();
+    const todayStr = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+    const goals = (p.goals || []).map((g) => (g.id === id ? { ...g, done: nowDone, doneDate: nowDone ? todayStr : "" } : g));
+    // Erreichtes Ziel -> automatisch als Meilenstein mit Abhak-Datum; Haken entfernt -> Meilenstein wieder weg
+    let milestones = (p.milestones || []).filter((m) => m.goalId !== id);
+    if (nowDone) milestones = [...milestones, { id: uid(), text: goal.text, date: todayStr, goalId: id }];
+    updateProject(p.id, { goals, milestones });
     track("projektziel_umgeschaltet");
+  }
+  // ===== Prioritäten: Reihenfolge der Ziele = Priorität (oben am wichtigsten) =====
+  function pvCommitGoalOrder(p, order) {
+    const goals = p.goals || [];
+    const byId = new Map(goals.map((g) => [g.id, g]));
+    const next = order.map((id) => byId.get(id)).filter(Boolean);
+    if (next.length !== goals.length || next.every((g, i) => g.id === goals[i].id)) return;
+    updateProject(p.id, { goals: next });
+    track("projektziel_priorisiert");
+  }
+  function pvMoveGoal(p, id, dir) {
+    const order = (p.goals || []).map((g) => g.id);
+    const from = order.indexOf(id), to = from + dir;
+    if (from < 0 || to < 0 || to >= order.length) return;
+    order.splice(from, 1); order.splice(to, 0, id);
+    pvCommitGoalOrder(p, order);
+  }
+  function pvGoalDragStart(e, p, id) {
+    if (e.button != null && e.button > 0) return;
+    e.preventDefault();
+    const start = { pid: p.id, dragId: id, order: (p.goals || []).map((g) => g.id) };
+    goalDragRef.current = start;
+    setGoalDrag(start);
+    // Die Projektansicht scrollt in einem eigenen Container (.pv), nicht im Fenster
+    const scroller = e.currentTarget && e.currentTarget.closest ? e.currentTarget.closest(".pv") : null;
+    const last = { x: e.clientX, y: e.clientY };
+    const hit = (cx, cy) => {
+      const cur = goalDragRef.current;
+      if (!cur) return;
+      const el = document.elementFromPoint(cx, cy);
+      let row = el && el.closest ? el.closest("[data-goal-id]") : null;
+      if (!row) {
+        // Zeiger über der festen Kopfleiste/außerhalb der Liste: Zeile über die Position bestimmen
+        const rows = Array.from(document.querySelectorAll("[data-goal-id]"));
+        if (!rows.length) return;
+        const f = rows[0].getBoundingClientRect(), l = rows[rows.length - 1].getBoundingClientRect();
+        if (cy <= f.top) row = rows[0];
+        else if (cy >= l.bottom) row = rows[rows.length - 1];
+        else row = rows.find((r) => { const b = r.getBoundingClientRect(); return cy >= b.top && cy <= b.bottom; }) || null;
+      }
+      if (!row) return;
+      const overId = row.getAttribute("data-goal-id");
+      if (!overId || overId === cur.dragId) return;
+      const from = cur.order.indexOf(cur.dragId), to = cur.order.indexOf(overId);
+      if (from < 0 || to < 0) return;
+      const r = row.getBoundingClientRect();
+      const mid = r.top + r.height / 2;
+      if (to > from ? cy < mid : cy > mid) return; // erst über der Mitte der Zeile tauschen
+      const order = cur.order.slice();
+      order.splice(from, 1); order.splice(to, 0, cur.dragId);
+      const nxt = { ...cur, order };
+      goalDragRef.current = nxt;
+      setGoalDrag(nxt);
+    };
+    const move = (ev) => { last.x = ev.clientX; last.y = ev.clientY; hit(ev.clientX, ev.clientY); };
+    // Auto-Scroll läuft dauerhaft, solange der Finger/Zeiger am oberen oder unteren Rand bleibt
+    const tick = setInterval(() => {
+      const r = scroller ? scroller.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
+      const dy = last.y < r.top + 70 ? -10 : last.y > r.bottom - 70 ? 10 : 0;
+      if (!dy) return;
+      if (scroller) scroller.scrollTop += dy; else window.scrollBy(0, dy);
+      hit(last.x, last.y);
+    }, 16);
+    const end = () => {
+      clearInterval(tick);
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", end);
+      window.removeEventListener("pointercancel", end);
+      const cur = goalDragRef.current;
+      goalDragRef.current = null;
+      setGoalDrag(null);
+      if (cur) pvCommitGoalOrder(p, cur.order);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", end);
+    window.addEventListener("pointercancel", end);
   }
   function pvRemoveGoal(p, id) {
     updateProject(p.id, { goals: (p.goals || []).filter((g) => g.id !== id) });
@@ -1747,7 +1850,8 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
     };
   }, [lockScroll]);
 
-  const hasBubbleStage = viewMode === "bubbles" && filtered.length > 0;
+  // Nur im Ideen-Tab existiert die Fläche; ohne activeTab wurde sie nach Start auf "Projekte" nie gemessen (leerer Himmel)
+  const hasBubbleStage = activeTab === "ideen" && viewMode === "bubbles" && filtered.length > 0;
 
   useEffect(() => {
     if (!hasBubbleStage || !stageRef.current) return;
@@ -2196,6 +2300,12 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
         .rocket-gescheitert { animation: none; }
         .rocket-gescheitert .rocket-fig { transform: rotate(68deg); opacity: 0.55; filter: grayscale(0.7); }
         .rocket-gescheitert:hover .rocket-fig { transform: rotate(68deg) scale(1.04); }
+        .rocket-item .rocket-fig.rocket-alarm, .pv-rocket.rocket-alarm { transform-origin: 50% 85%; animation: rocket-crash 1.1s ease-in-out infinite, rocket-alarm-glow 0.8s ease-in-out infinite; }
+        .rocket-alert { margin-top: 4px; font-size: 10.5px; font-weight: 800; color: #FF9A9A; animation: rocket-alert-blink 0.8s ease-in-out infinite; }
+        @keyframes rocket-crash { 0%, 100% { transform: rotate(0) translateY(0); } 15% { transform: rotate(-11deg) translateY(3px); } 30% { transform: rotate(8deg) translateY(7px); } 45% { transform: rotate(-6deg) translateY(4px); } 60% { transform: rotate(9deg) translateY(9px); } 80% { transform: rotate(-3deg) translateY(2px); } }
+        @keyframes rocket-alarm-glow { 0%, 100% { filter: drop-shadow(0 0 0 rgba(255, 60, 60, 0)); } 50% { filter: drop-shadow(0 0 9px rgba(255, 60, 60, 0.95)) drop-shadow(0 0 3px rgba(255, 60, 60, 0.9)); } }
+        @keyframes rocket-alert-blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
+        @media (prefers-reduced-motion: reduce) { .rocket-item .rocket-fig.rocket-alarm, .pv-rocket.rocket-alarm { animation: rocket-alarm-glow 1.6s ease-in-out infinite; } }
         @keyframes rocket-bob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-12px); } }
         @keyframes rocket-flicker { from { transform: scaleY(0.82); } to { transform: scaleY(1.12); } }
         @keyframes rocket-twinkle { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
@@ -2227,7 +2337,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
           width: 100%; background: rgba(255,255,255,0.7); border: 1px solid var(--line); border-radius: 14px; padding: 10px 12px;
           font-family: 'Nunito', sans-serif; font-size: 14px; color: var(--ink); resize: vertical;
         }
-        .pv-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+        .pv-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
         .pv-stat { background: var(--surface); border-radius: 16px; box-shadow: var(--card-shadow); padding: 12px 6px; text-align: center; }
         .pv-stat b { display: block; font-family: 'Baloo 2', cursive; font-size: 20px; color: var(--ink); }
         .pv-stat span { font-size: 10.5px; color: var(--ink-dim); font-weight: 700; }
@@ -2249,6 +2359,14 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
         .pv-late { background: rgba(255,93,143,0.15); color: #C2305F; font-weight: 700; }
         .pv-x { background: none; border: none; color: var(--ink-dim); font-size: 20px; cursor: pointer; padding: 0 4px; line-height: 1; }
         .pv-x:hover { color: var(--rust); }
+        .pv-hint { font-size: 12px; color: var(--ink-dim); margin: -4px 0 8px; }
+        .pv-grip { background: none; border: none; color: var(--ink-dim); font-size: 20px; line-height: 1; padding: 6px 2px; cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; flex-shrink: 0; }
+        .pv-grip:active { cursor: grabbing; }
+        .pv-grip:focus-visible { outline: 2px solid var(--navy); border-radius: 6px; }
+        .pv-prio { min-width: 22px; height: 22px; border-radius: 7px; background: var(--surface-2); color: var(--ink-dim); font-size: 11.5px; font-weight: 800; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+        .pv-prio-top { background: #FFD54A; color: #4A2F00; }
+        .pv-item { transition: background-color 0.15s ease, box-shadow 0.15s ease; }
+        .pv-dragging { background: var(--surface-2); box-shadow: 0 6px 18px rgba(43, 34, 80, 0.22); border-radius: 12px; position: relative; z-index: 2; }
         .pv-add { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
         .pv-add input[type="text"] { flex: 1 1 160px; min-width: 0; background: var(--surface-2); border: 1px solid var(--line); border-radius: 12px; padding: 9px 11px; font-family: 'Nunito', sans-serif; font-size: 14px; color: var(--ink); }
         .pv-add input[type="date"] { background: var(--surface-2); border: 1px solid var(--line); border-radius: 12px; padding: 8px 10px; font-family: 'Nunito', sans-serif; font-size: 13px; color: var(--ink); color-scheme: light; }
@@ -2650,6 +2768,43 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
         .bubble-legend span { display: flex; align-items: center; gap: 6px; }
         .bubble-legend .dot { width: 8px; height: 8px; border-radius: 50%; }
 
+        /* ===== Wolken statt Bubbles: Hitbox bleibt rund (Physik), gezeichnet wird eine Wolke ===== */
+        .cloud-float { padding: 0; }
+        .cloud-float .b-title { max-width: 72%; }
+        /* Wolken-Fläche im gleichen Nachthimmel wie die Projekte */
+        .bubble-stage.rocket-sky {
+          padding: 0; border-radius: 24px;
+          background:
+            radial-gradient(1.5px 1.5px at 12% 18%, #fff 50%, transparent 51%),
+            radial-gradient(1px 1px at 38% 62%, #fff 50%, transparent 51%),
+            radial-gradient(1.5px 1.5px at 66% 24%, #fff 50%, transparent 51%),
+            radial-gradient(1px 1px at 84% 70%, #fff 50%, transparent 51%),
+            radial-gradient(1px 1px at 52% 10%, #fff 50%, transparent 51%),
+            radial-gradient(1.5px 1.5px at 24% 82%, #fff 50%, transparent 51%),
+            linear-gradient(180deg, #1B1646 0%, #3A2A7A 55%, #6C4BB5 100%);
+          box-shadow: var(--card-shadow);
+        }
+        @media (max-width: 640px) { .bubble-stage.rocket-sky { border-radius: 0; box-shadow: none; } }
+        .cloud-float, .wrap .bubble-float.bubble-gold.cloud-float { background: none; box-shadow: none !important; }
+        .cloud-float.bubble-gold::before, .cloud-float.bubble-stale::after { display: none; }
+        .cloud-float:hover { filter: brightness(1.1); }
+        .cloud-svg {
+          position: absolute; left: -6%; top: -4%; width: 116%; height: 116%; overflow: visible;
+          pointer-events: none; z-index: 0;
+        }
+        .cloud-float .b-title, .cloud-float .b-score { position: relative; z-index: 1; }
+        .cloud-float .b-title { -webkit-line-clamp: 2; }
+        .cloud-float .bubble-momentum { z-index: 2; bottom: 20%; left: 12%; }
+        /* Performance: keine Filter auf (vielen) Wolken. Eingeschlafene Ideen pulsieren über den Rand (billig),
+           nur die eine Gold-Wolke darf den teuren Glüh-Filter animieren. */
+        .cloud-pulse { opacity: 0; will-change: opacity; animation: cloud-pulse-fade 2.4s ease-in-out infinite; }
+        .bubble-gold .cloud-svg:not(.cloud-pulse) { animation: cloud-gold-glow 2.6s ease-in-out infinite; }
+        @keyframes cloud-pulse-fade { 50% { opacity: 1; } }
+        @keyframes cloud-gold-glow {
+          0%, 100% { filter: drop-shadow(0 8px 10px rgba(240, 180, 20, 0.6)) drop-shadow(0 0 8px rgba(255, 205, 60, 0.5)); }
+          50% { filter: drop-shadow(0 8px 12px rgba(240, 180, 20, 0.85)) drop-shadow(0 0 18px rgba(255, 205, 60, 0.85)); }
+        }
+
         /* Kompaktes Layout für schmale Bildschirme (iPhone etc.) —
            alles soll ohne Zoomen/Verschieben auf eine Seite passen. */
         .bottom-nav {
@@ -2826,7 +2981,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
           <div className="sortrow" style={{ gap: "16px" }}>
             <div className="view-toggle">
               <button className={viewMode === "tabelle" ? "active" : ""} onClick={() => { setViewMode("tabelle"); track("ansicht_gewechselt", { ansicht: "tabelle" }); }}>Tabelle</button>
-              <button className={viewMode === "bubbles" ? "active" : ""} onClick={() => { setViewMode("bubbles"); track("ansicht_gewechselt", { ansicht: "bubbles" }); }}>Bubbles</button>
+              <button className={viewMode === "bubbles" ? "active" : ""} onClick={() => { setViewMode("bubbles"); track("ansicht_gewechselt", { ansicht: "bubbles" }); }}>Wolken</button>
             </div>
           </div>
         </div>
@@ -2855,7 +3010,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
             ))}
           </div>
           <div
-            className="bubble-stage"
+            className="bubble-stage rocket-sky"
             ref={stageRef}
             onPointerMove={handleStageMouseMove}
             onPointerLeave={handleStageMouseLeave}
@@ -2867,7 +3022,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
               const fontSize = idea.status === "verworfen" ? 9 : 11 + scoreToT(score) * 6.5 + (idea.status !== "verworfen" && scoreSpan >= 0.05 && scoreToT(score) >= 0.999 ? 2 : 0);
               const stale = isStale(idea);
               const isTop = idea.status !== "verworfen" && scoreSpan >= 0.05 && scoreToT(score) >= 0.999;
-              const fg = isTop ? "#4A2F00" : st.text;
+              const fg = isTop ? "#4A2F00" : "#2B2250";
               return (
                 <div
                   key={idea.id}
@@ -2876,7 +3031,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
                     const q = simRef.current[idea.id];
                     if (el && q) el.style.transform = `translate(${q.x - q.r}px, ${q.y - q.r}px)`;
                   }}
-                  className={`bubble-float${stale ? " bubble-stale" : ""}${isTop ? " bubble-gold" : ""}`}
+                  className={`bubble-float cloud-float${stale ? " bubble-stale" : ""}${isTop ? " bubble-gold" : ""}`}
                   onPointerDown={(e) => handleBubblePointerDown(e, idea)}
                   style={{
                     "--d": popDelay(idea.id),
@@ -2884,16 +3039,23 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
                     height: size,
                     color: fg,
                     border: "none",
-                    backgroundImage: isTop
-                      ? "radial-gradient(circle at 32% 24%, #FFF3B0 0%, #FFD54A 40%, #E8A817 75%, #B9780A 100%)"
-                      : `radial-gradient(circle at 32% 24%, ${shade(st.color, 0.5)} 0%, ${st.color} 55%, ${shade(st.color, -0.15)} 100%)`,
-                    boxShadow: `0 14px 26px -8px ${st.color}b3, inset 0 3px 6px rgba(255,255,255,0.4), inset 0 -8px 12px rgba(0,0,0,0.15)`,
                   }}
                   title={`${idea.description || idea.title}${stale ? " — seit über einer Woche kein Meilenstein" : ""}`}
                 >
-                  <span className="bubble-ring"></span>
-                  <div className="b-title" style={{ fontSize, textShadow: !isTop && st.text === "#fff" ? "0 1px 3px rgba(0,0,0,0.3)" : "0 1px 0 rgba(255,255,255,0.5)" }}>{idea.title}</div>
-                  <div className="b-score" style={{ color: fg, textShadow: !isTop && st.text === "#fff" ? "0 1px 2px rgba(0,0,0,0.3)" : "0 1px 0 rgba(255,255,255,0.5)" }}>{isTop ? "👑 " : ""}{score.toFixed(1)}</div>
+                  <svg className="cloud-svg" viewBox="0 0 100 100" aria-hidden="true">
+                    {!isTop && <path d="M25 72 C10 72 3 60 8 50 C12 42 20 40 26 41 C27 28 38 20 50 22 C60 24 66 30 68 38 C80 34 92 42 92 55 C92 66 84 72 75 72 Z" transform="translate(0 4)" fill="rgba(20,12,50,0.32)" />}
+                    <path className="cloud-edge" d="M25 72 C10 72 3 60 8 50 C12 42 20 40 26 41 C27 28 38 20 50 22 C60 24 66 30 68 38 C80 34 92 42 92 55 C92 66 84 72 75 72 Z" fill={isTop ? "#FFD54A" : "#FFFFFF"} stroke={isTop ? "#C98F0A" : st.color} strokeWidth={isTop ? "1.6" : "2.6"} strokeLinejoin="round" />
+                    {isTop
+                      ? <path d="M26 41 C27 28 38 20 50 22 C60 24 66 30 68 38 C56 33 40 33 26 41 Z" fill="rgba(255,255,255,0.35)" />
+                      : <path d="M10 58 C30 68 70 68 90 58 C92 66 84 72 75 72 L25 72 C15 72 10 66 10 58 Z" fill="rgba(150,160,220,0.22)" />}
+                  </svg>
+                  {stale && (
+                    <svg className="cloud-svg cloud-pulse" viewBox="0 0 100 100" aria-hidden="true">
+                      <path d="M25 72 C10 72 3 60 8 50 C12 42 20 40 26 41 C27 28 38 20 50 22 C60 24 66 30 68 38 C80 34 92 42 92 55 C92 66 84 72 75 72 Z" fill="none" stroke="#FF3D7F" strokeWidth="5" strokeLinejoin="round" />
+                    </svg>
+                  )}
+                  <div className="b-title" style={{ fontSize, textShadow: "none" }}>{idea.title}</div>
+                  <div className="b-score" style={{ color: fg, textShadow: "none" }}>{isTop ? "👑 " : ""}{score.toFixed(1)}</div>
                   {recentMilestoneCount(idea) > 0 && (
                     <div className="bubble-momentum" title={`${recentMilestoneCount(idea)} Meilenstein(e) in den letzten 7 Tagen`}>
                       🔥{recentMilestoneCount(idea)}
@@ -3010,6 +3172,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
                   const h = rocketHeight(p);
                   const flying = p.status === "aktiv" || p.status === "problem";
                   const mCount = (p.milestones || []).length;
+                  const danger = isRocketInDanger(p);
                   return (
                     <div
                       key={p.id}
@@ -3022,12 +3185,13 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
                       }}
                       title="Projekt öffnen"
                     >
-                      <div className="rocket-fig" style={{ width: h * 0.62, height: h * 1.1 }}>
+                      <div className={`rocket-fig${danger ? " rocket-alarm" : ""}`} style={{ width: h * 0.62, height: h * 1.1 }}>
                         <RocketSvg level={level} color={st.color} flying={flying} uid={p.id} />
                       </div>
                       <div className="rocket-name">{p.title}</div>
                       <div className="rocket-badge" style={{ background: st.color, color: st.text }}>{st.icon} {st.label}</div>
                       <div className="rocket-meta">{"⭐".repeat(level)} · {mCount} Meilenstein{mCount === 1 ? "" : "e"}</div>
+                      {danger && <div className="rocket-alert">⚠️ Absturzgefahr · seit {rocketIdleDays(p)} Tagen nichts eingetragen</div>}
                     </div>
                   );
                 })}
@@ -3086,7 +3250,6 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
                         <span>Gelöscht am {p.deletedAt ? new Date(p.deletedAt).toLocaleDateString("de-DE") : "–"}</span>
                         <span>🏁 {(p.milestones || []).length}</span>
                         <span>🎯 {(p.goals || []).length}</span>
-                        <span>✅ {(p.todos || []).length}</span>
                       </div>
                     )}
                     <div className="trash-actions">
@@ -3119,7 +3282,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
             </div>
           )}
 
-          {(!goals || (!goals.ideaType && !goals.monthlyIncome && !(goals.industries || []).length && !goals.timeframe)) && (
+          {(!goals || (!goals.ideaType && !goals.monthlyIncome && !(goals.industries || []).length && !goals.timeframe && !goals.startCapital)) && (
             <div className="analysis-notice analysis-notice-soft">
               🎯 Tipp: Mit hinterlegten Zielen wird die Analyse deutlich treffender.{" "}
               <button onClick={() => setActiveTab("ziele")}>Ziele festlegen</button>
@@ -3531,12 +3694,11 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
         const p = projects.find((x) => x.id === openProjectId) || trash.find((x) => x.id === openProjectId);
         if (!p) return null;
         const st = PROJECT_STATUS[p.status] || PROJECT_STATUS.aktiv;
-        const todos = [...(p.todos || [])].sort((a, b) => (a.done - b.done) || String(a.due || "9999").localeCompare(String(b.due || "9999")));
         const goals = p.goals || [];
         const milestones = [...(p.milestones || [])].sort((a, b) => new Date(b.date) - new Date(a.date));
         const today = new Date().toISOString().slice(0, 10);
-        const doneItems = todos.filter((t) => t.done).length + goals.filter((g) => g.done).length;
-        const totalItems = todos.length + goals.length;
+        const doneItems = goals.filter((g) => g.done).length;
+        const totalItems = goals.length;
         const pct = totalItems ? Math.round((doneItems / totalItems) * 100) : 0;
         const level = rocketLevel(p);
         return (
@@ -3558,7 +3720,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
             <div className="pv-body">
               {inTrash && <div className="pv-trash-banner">🗑️ Dieses Projekt liegt im Papierkorb. Hier kannst du nichts mehr ändern — nur reaktivieren oder endgültig löschen.</div>}
               <div className="pv-hero">
-                <div className="pv-rocket"><RocketSvg level={level} color={st.color} flying={p.status === "aktiv" || p.status === "problem"} uid={"pv" + p.id} /></div>
+                <div className={`pv-rocket${isRocketInDanger(p) ? " rocket-alarm" : ""}`} title={isRocketInDanger(p) ? `Absturzgefahr: seit ${rocketIdleDays(p)} Tagen nichts eingetragen` : undefined}><RocketSvg level={level} color={st.color} flying={p.status === "aktiv" || p.status === "problem"} uid={"pv" + p.id} /></div>
                 <div className="pv-hero-text">
                   <input className="pv-title" value={pvTitle} onChange={(e) => setPvTitle(e.target.value)} onBlur={() => pvSaveText(p)} placeholder="Projektname" disabled={inTrash} />
                   <div className="pv-level">{"⭐".repeat(level)} Stufe {level}</div>
@@ -3571,7 +3733,6 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
 
               <div className="pv-stats">
                 <div className="pv-stat"><b>{totalItems ? pct + " %" : "–"}</b><span>Fortschritt</span></div>
-                <div className="pv-stat"><b>{todos.filter((t) => !t.done).length}</b><span>Offene To-dos</span></div>
                 <div className="pv-stat"><b>{goals.filter((g) => g.done).length}/{goals.length}</b><span>Ziele erreicht</span></div>
                 <div className="pv-stat"><b>{milestones.length}</b><span>Meilensteine</span></div>
               </div>
@@ -3580,8 +3741,15 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
               <section className="pv-section">
                 <h3>🎯 Projektziele</h3>
                 {goals.length === 0 && <p className="pv-empty">Noch keine Ziele. Was soll dieses Projekt erreichen?</p>}
-                {goals.map((g) => (
-                  <div className={`pv-item${g.done ? " pv-done" : ""}`} key={g.id}>
+                {goals.length > 1 && !inTrash && <p className="pv-hint">↕ Reihenfolge = Priorität: oben das wichtigste Ziel. Zum Verschieben am ⠿ ziehen.</p>}
+                {(goalDrag && goalDrag.pid === p.id ? goalDrag.order.map((id) => goals.find((x) => x.id === id)).filter(Boolean) : goals).map((g, gi) => (
+                  <div className={`pv-item${g.done ? " pv-done" : ""}${goalDrag && goalDrag.dragId === g.id ? " pv-dragging" : ""}`} key={g.id} data-goal-id={g.id}>
+                    {!inTrash && goals.length > 1 && (
+                      <button className="pv-grip" aria-label="Priorität ändern (ziehen oder Pfeiltasten)" title="Ziehen zum Verschieben"
+                        onPointerDown={(e) => pvGoalDragStart(e, p, g.id)}
+                        onKeyDown={(e) => { if (e.key === "ArrowUp") { e.preventDefault(); pvMoveGoal(p, g.id, -1); } else if (e.key === "ArrowDown") { e.preventDefault(); pvMoveGoal(p, g.id, 1); } }}>⠿</button>
+                    )}
+                    <span className={`pv-prio${gi === 0 && goals.length > 1 ? " pv-prio-top" : ""}`} title={`Priorität ${gi + 1}`}>{gi + 1}</span>
                     <button className="pv-check" disabled={inTrash} onClick={() => pvToggleGoal(p, g.id)} aria-label="erledigt">{g.done ? "✓" : ""}</button>
                     <span className="pv-text">{g.text}</span>
                     {g.date && <span className={`pv-date${!g.done && g.date < today ? " pv-late" : ""}`}>{formatMilestoneDate(g.date)}</span>}
@@ -3597,30 +3765,11 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
               </section>
 
               <section className="pv-section">
-                <h3>✅ To-dos</h3>
-                {todos.length === 0 && <p className="pv-empty">Noch keine To-dos. Was ist der nächste Schritt?</p>}
-                {todos.map((t) => (
-                  <div className={`pv-item${t.done ? " pv-done" : ""}`} key={t.id}>
-                    <button className="pv-check" disabled={inTrash} onClick={() => pvToggleTodo(p, t.id)} aria-label="erledigt">{t.done ? "✓" : ""}</button>
-                    <span className="pv-text">{t.text}</span>
-                    {t.due && <span className={`pv-date${!t.done && t.due < today ? " pv-late" : ""}`}>{formatMilestoneDate(t.due)}</span>}
-                    {!inTrash && <button className="pv-x" onClick={() => pvRemoveTodo(p, t.id)} aria-label="To-do löschen">×</button>}
-                  </div>
-                ))}
-                <div className="pv-add" hidden={inTrash}>
-                  <input type="text" value={pvTodoText} onChange={(e) => setPvTodoText(e.target.value)} placeholder="Neues To-do"
-                    onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); pvAddTodo(p); } }} />
-                  <input type="date" value={pvTodoDue} onChange={(e) => setPvTodoDue(e.target.value)} aria-label="Fällig am" />
-                  <button className="btn-secondary" onClick={() => pvAddTodo(p)}>+ Hinzufügen</button>
-                </div>
-              </section>
-
-              <section className="pv-section">
                 <h3>🏁 Meilensteine</h3>
                 {milestones.length === 0 && <p className="pv-empty">Noch keine Meilensteine. Trag ein, was du erreicht hast — die Rakete wächst mit.</p>}
                 {milestones.map((m) => (
                   <div className="pv-item" key={m.id}>
-                    <span className="pv-flag">🏁</span>
+                    <span className="pv-flag">{m.goalId ? "🎯" : "🏁"}</span>
                     <span className="pv-text">{m.text}</span>
                     <span className="pv-date">{formatMilestoneDate(m.date)}</span>
                     {!inTrash && <button className="pv-x" onClick={() => pvRemoveMilestone(p, m.id)} aria-label="Meilenstein löschen">×</button>}
