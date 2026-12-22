@@ -135,11 +135,11 @@
   #google-signin-btn { background: var(--c-green); border-radius: 6px; box-shadow: none; font-weight: 600; }
   #google-signin-btn:hover { background: var(--c-green-2); }
   @media (min-width: 900px) {
-    .login-gate { display: grid; grid-template-columns: 1fr 1fr; align-items: center; padding: 0 max(48px, calc((100vw - 1200px) / 2)); }
+    .login-gate { flex-direction: row; align-items: center; padding: 0 max(48px, calc((100vw - 1200px) / 2)); }
     .deco-bubbles { left: 50%; }
     .deco-cluster { top: 50%; transform: translate(-50%, -50%) scale(1.5); }
     .login-note { display: none; }
-    .login-content { margin: 0; max-width: 420px; }
+    .login-content { margin: 0; width: 420px; }
     .brand-title { font-size: 48px; line-height: 1.1; }
     .brand-tagline { font-size: 20px; margin-bottom: 32px; }
     .login-secondary, .login-version, .login-error { text-align: left; }
@@ -179,7 +179,7 @@
 
 <script>
   // ===== APP-VERSION — bei jedem Update erhöhen =====
-  window.APP_VERSION = "1.15.0";
+  window.APP_VERSION = "1.16.0";
   // URL des KI-Proxys (Cloudflare Worker) hier eintragen, z. B. "https://startup-bubbles-ki.DEINNAME.workers.dev"
   window.AI_ENDPOINT = "";
   // ===== KI über Gemini (Firebase AI Logic) =====
@@ -1704,11 +1704,6 @@ html .wrap { background: var(--c-bg); padding: 16px 16px 100px; font-size: 14px;
 .wrap .cloud-float .bubble-momentum { bottom: 17%; }
 .side-row:last-child { border-bottom: none !important; }
 .wrap :is(.rocket-sky, .bubble-stage.rocket-sky) { border-radius: 12px; box-shadow: none; }
-html[data-sky="ruhig"] .wrap :is(.rocket-sky, .bubble-stage.rocket-sky) { background: radial-gradient(circle, var(--line) 1px, transparent 1.5px) 0 0 / 24px 24px, var(--c-subtle); border: 1px solid var(--line); }
-html[data-sky="ruhig"] .wrap .rocket-sky::before, html[data-sky="ruhig"] .wrap .rocket-sky::after { display: none; }
-html[data-sky="ruhig"] .wrap .rocket-name { color: var(--ink); }
-html[data-sky="ruhig"] .wrap .rocket-meta { color: var(--ink-dim); }
-html[data-sky="ruhig"] .wrap .rocket-alert { color: var(--c-red); }
 .wrap .rocket-name { font-size: 15px; font-weight: 600; }
 .wrap .rocket-meta, .wrap .rocket-alert { font-size: 12px; }
 .wrap .rocket-badge { font-size: 12px; font-weight: 600; }
