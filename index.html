@@ -141,10 +141,19 @@
 
 <script>
   // ===== APP-VERSION — bei jedem Update erhöhen =====
-  window.APP_VERSION = "1.12.3";
+  window.APP_VERSION = "1.15.0";
   // URL des KI-Proxys (Cloudflare Worker) hier eintragen, z. B. "https://startup-bubbles-ki.DEINNAME.workers.dev"
   window.AI_ENDPOINT = "";
-  window.APP_BUILD = "14.11.2026";
+  // ===== KI über Gemini (Firebase AI Logic) =====
+  window.GEMINI_ENABLED = true;               // false = Gemini aus
+  // Modellnamen laut Firebase-Konsole/Doku, bei Fehler "model not found" hier anpassen
+  window.GEMINI_MODEL = "gemini-3.5-flash-lite";      // ohne Premium (großes Gratis-Kontingent)
+  window.GEMINI_MODEL_PREMIUM = "gemini-3.6-flash";   // mit Premium; ist das Kontingent leer, springt GEMINI_MODEL ein
+  // KI-Analysen pro Tag und Nutzer. Dieselben Zahlen stehen in den Firestore-Regeln (aiLimit), immer beide ändern
+  window.AI_LIMITS = { free: 3, premium: 30 };
+  window.APPCHECK_PROVIDER = "enterprise";    // "enterprise" (reCAPTCHA Enterprise) oder "v3"
+  window.APPCHECK_SITE_KEY = "6LcG0k0uAAAAAN_1uhv_Hmqo1rLL_By0EEKnDwfU"; // Websiteschlüssel (öffentlich, reCAPTCHA Enterprise)
+  window.APP_BUILD = "22.12.2026";
   // Übergang Startseite -> App (Zoom in die Bubbles)
   window.__enterApp = function () {
     var gate = document.getElementById("login-gate");
@@ -193,13 +202,14 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.24.7/babel.min.js"></script>
 
 <script type="module">
-  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/12.14.0/firebase-app.js";
   import {
     getAuth, GoogleAuthProvider, signInWithPopup, onAuthStateChanged, signOut
-  } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+  } from "https://www.gstatic.com/firebasejs/12.14.0/firebase-auth.js";
   import {
-    getFirestore, doc, getDoc, setDoc, deleteField
-  } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+    getFirestore, doc, getDoc, setDoc, deleteField, collection, query, where, orderBy, limit, onSnapshot,
+    addDoc, updateDoc, deleteDoc, runTransaction, writeBatch, increment, serverTimestamp
+  } from "https://www.gstatic.com/firebasejs/12.14.0/firebase-firestore.js";
 
   const firebaseConfig = {
     apiKey: "AIzaSyBKHgOhpR0DkElyWsNxuK0vG-k9oAzLLPY",
@@ -221,7 +231,7 @@
   let analyticsMod = null;
   window.__initAnalytics = async function () {
     try {
-      analyticsMod = analyticsMod || (await import("https://www.gstatic.com/firebasejs/10.12.2/firebase-analytics.js"));
+      analyticsMod = analyticsMod || (await import("https://www.gstatic.com/firebasejs/12.14.0/firebase-analytics.js"));
       if (!(await analyticsMod.isSupported())) return;
       if (!analytics) analytics = analyticsMod.getAnalytics(firebaseApp);
       analyticsMod.setAnalyticsCollectionEnabled(analytics, true);
@@ -241,6 +251,59 @@
     });
   };
   try { if (localStorage.getItem(window.CONSENT_KEY) === "yes") window.__initAnalytics(); } catch (e) {}
+
+  // ===== Gemini über Firebase AI Logic (wird erst beim ersten Aufruf geladen) =====
+  let aiInstance = null;
+  async function ensureAI() {
+    if (aiInstance) return aiInstance;
+    const V = "https://www.gstatic.com/firebasejs/12.14.0/";
+    const dbg = /^(localhost|127\.0\.0\.1)$/.test(location.hostname) || /[?&]appcheckdebug=1/.test(location.search);
+    if (dbg) self.FIREBASE_APPCHECK_DEBUG_TOKEN = true; // Debug-Token erscheint in der Browser-Konsole
+    if (window.APPCHECK_SITE_KEY || dbg) {
+      const ac = await import(V + "firebase-app-check.js");
+      const prov = window.APPCHECK_PROVIDER === "v3"
+        ? new ac.ReCaptchaV3Provider(window.APPCHECK_SITE_KEY || "debug")
+        : new ac.ReCaptchaEnterpriseProvider(window.APPCHECK_SITE_KEY || "debug");
+      ac.initializeAppCheck(firebaseApp, { provider: prov, isTokenAutoRefreshEnabled: true });
+    }
+    const m = await import(V + "firebase-ai.js");
+    const ai = m.getAI(firebaseApp, { backend: new m.GoogleAIBackend() });
+    aiInstance = { m, ai, models: {} };
+    return aiInstance;
+  }
+  async function geminiGenerate(inst, name, system, prompt) {
+    const key = name + "|" + system;
+    const model = inst.models[key] || (inst.models[key] = inst.m.getGenerativeModel(inst.ai, {
+      model: name,
+      systemInstruction: system,
+      generationConfig: { temperature: 0.4 },
+    }));
+    const result = await model.generateContent(prompt);
+    return result.response.text();
+  }
+  const isQuotaError = (msg) => /429|quota|RESOURCE_EXHAUSTED|rate/i.test(msg);
+  const errorMessage = (e) => String(e && (e.message || e.code) || e);
+  window.__geminiAsk = async function (system, prompt, premium) {
+    let inst;
+    try { inst = await ensureAI(); }
+    catch (e) { console.warn("Gemini-Laden fehlgeschlagen", e); throw { code: "gemini_load", message: String(e && e.message || e) }; }
+    try {
+      if (premium) {
+        try { return await geminiGenerate(inst, window.GEMINI_MODEL_PREMIUM, system, prompt); }
+        catch (e) { if (!isQuotaError(errorMessage(e))) throw e; }
+      }
+      return await geminiGenerate(inst, window.GEMINI_MODEL, system, prompt);
+    } catch (e) {
+      console.warn("Gemini-Fehler", e);
+      const msg = errorMessage(e);
+      if (isQuotaError(msg)) throw { code: "rate_limited" };
+      if (/app.?check|appcheck|token/i.test(msg)) throw { code: "appcheck", message: msg };
+      if (/not found|404|model/i.test(msg)) throw { code: "gemini_model", message: msg };
+      if (/403|PERMISSION|has not been used|disabled|API_KEY|not enabled/i.test(msg)) throw { code: "gemini_not_enabled", message: msg };
+      if (/network|fetch|offline/i.test(msg)) throw { code: "network" };
+      throw { code: "gemini_error", message: msg };
+    }
+  };
 
   let currentUser = null;
   let appMounted = false;
@@ -303,6 +366,103 @@
     },
   };
 
+  async function readPremium() {
+    const s = await getDoc(doc(db, "premium", currentUser.uid));
+    return s.exists() && s.data().active === true;
+  }
+
+  // ===== KI-Tageslimit: Zähler in aiUsage/{uid}, die Firestore-Regeln begrenzen ihn =====
+  const DAY_MS = 86400000; // Der Tag wechselt um 0 Uhr UTC, wie in den Regeln
+  const usageRef = () => doc(db, "aiUsage", currentUser.uid);
+  const usedToday = (snap, day) => (snap.exists() && snap.data().day === day ? snap.data().count : 0);
+  window.aiQuota = {
+    async status() {
+      const day = Math.floor(Date.now() / DAY_MS);
+      const [premium, snap] = await Promise.all([readPremium(), getDoc(usageRef())]);
+      return {
+        premium,
+        used: usedToday(snap, day),
+        limit: premium ? window.AI_LIMITS.premium : window.AI_LIMITS.free,
+        resetsAt: (day + 1) * DAY_MS,
+      };
+    },
+    // Zählt eine Analyse. Ist das Limit erreicht, lehnt Firestore das Schreiben ab
+    count: () => runTransaction(db, async (tx) => {
+      const day = Math.floor(Date.now() / DAY_MS);
+      const used = usedToday(await tx.get(usageRef()), day);
+      tx.set(usageRef(), { day, count: used + 1 });
+    }),
+  };
+
+  // ===== Community: Beiträge, Pitches, Kommentare, Bewerbungen (Regeln siehe firestore.rules) =====
+  const communityUnsubs = new Set();
+  function communityWatch(q, map, cb, onErr) {
+    const stop = onSnapshot(q, (s) => cb(map(s)), (e) => { console.warn("community", e); if (onErr) onErr(e); });
+    const off = () => { communityUnsubs.delete(off); stop(); };
+    communityUnsubs.add(off);
+    return off;
+  }
+  function communityRow(d) {
+    const v = d.data({ serverTimestamps: "estimate" });
+    return { ...v, id: d.id, createdAt: v.createdAt && v.createdAt.toMillis ? v.createdAt.toMillis() : Date.now() };
+  }
+  const communityRows = (s) => s.docs.map(communityRow);
+  const boardDoc = (kind, id, ...rest) => doc(db, kind, id, ...rest);
+  window.community = {
+    uid: () => (currentUser ? currentUser.uid : null),
+    isPremium: readPremium,
+    watchFeed(kind, { sort, mine, count }, cb, onErr) {
+      const col = collection(db, kind);
+      const q = mine
+        ? query(col, where("uid", "==", currentUser.uid), limit(count))
+        : query(col, orderBy(sort === "top" ? "score" : "createdAt", "desc"), limit(count));
+      return communityWatch(q, communityRows, cb, onErr);
+    },
+    watchPost: (kind, id, cb, onErr) => communityWatch(boardDoc(kind, id), (d) => (d.exists() ? communityRow(d) : null), cb, onErr),
+    watchComments: (kind, id, cb, onErr) =>
+      communityWatch(query(collection(db, kind, id, "comments"), orderBy("createdAt", "asc"), limit(300)), communityRows, cb, onErr),
+    watchApplications: (id, cb, onErr) =>
+      communityWatch(collection(db, "communityPitches", id, "applications"), communityRows, cb, onErr),
+    watchMyApplication: (id, cb, onErr) =>
+      communityWatch(boardDoc("communityPitches", id, "applications", currentUser.uid), (d) => (d.exists() ? communityRow(d) : null), cb, onErr),
+    async create(kind, data) {
+      const ref = await addDoc(collection(db, kind), {
+        ...data, uid: currentUser.uid, score: 0, commentCount: 0, lastCommentId: "", createdAt: serverTimestamp(),
+      });
+      return ref.id;
+    },
+    remove: (kind, id) => deleteDoc(boardDoc(kind, id)),
+    async myVote(kind, id) {
+      const s = await getDoc(boardDoc(kind, id, "votes", currentUser.uid));
+      return s.exists() ? s.data().v : 0;
+    },
+    vote: (kind, id, v) => runTransaction(db, async (tx) => {
+      const vRef = boardDoc(kind, id, "votes", currentUser.uid);
+      const s = await tx.get(vRef);
+      const old = s.exists() ? s.data().v : 0;
+      if (old === v) return;
+      tx.set(vRef, { v });
+      tx.update(boardDoc(kind, id), { score: increment(v - old) });
+    }),
+    async comment(kind, id, { name, text, parentId }) {
+      const cRef = doc(collection(db, kind, id, "comments"));
+      const batch = writeBatch(db);
+      batch.set(cRef, { uid: currentUser.uid, name, text, parentId: parentId || "", deleted: false, createdAt: serverTimestamp() });
+      batch.update(boardDoc(kind, id), { commentCount: increment(1), lastCommentId: cRef.id });
+      await batch.commit();
+    },
+    removeComment: (kind, id, cid) => updateDoc(boardDoc(kind, id, "comments", cid), { deleted: true, text: "", name: "" }),
+    setOpen: (id, open) => updateDoc(boardDoc("communityPitches", id), { open }),
+    apply: (id, data) => setDoc(boardDoc("communityPitches", id, "applications", currentUser.uid), {
+      ...data, uid: currentUser.uid, status: "offen", createdAt: serverTimestamp(),
+    }),
+    withdraw: (id) => deleteDoc(boardDoc("communityPitches", id, "applications", currentUser.uid)),
+    decide: (id, uid, status) => updateDoc(boardDoc("communityPitches", id, "applications", uid), { status }),
+    report: (kind, postId, commentId, reason) => addDoc(collection(db, "communityReports"), {
+      uid: currentUser.uid, kind, postId, commentId: commentId || "", reason, createdAt: serverTimestamp(),
+    }),
+  };
+
   function tryMount() {
     if (!currentUser || appMounted || typeof window.__mountBubblesApp !== "function") return;
     window.__mountBubblesApp({
@@ -348,6 +508,7 @@
         tryMount();
       }
     } else {
+      [...communityUnsubs].forEach((off) => off());
       loginGate.classList.remove("gate-leaving");
       loginGate.style.display = "flex";
       rootEl.classList.remove("app-enter");
@@ -570,7 +731,7 @@ const ONBOARD_STEPS = [CONSENT_STEP, ...GOAL_QUESTIONS];
 function emptyGoals() {
   return { ideaType: "", monthlyIncome: "", industries: [], timeframe: "", startCapital: "", onboarded: false };
 }
-const TAB_ORDER = ["ideen", "projekte", "papierkorb", "analyse", "ziele", "profil"];
+const TAB_ORDER = ["ideen", "projekte", "community", "papierkorb", "analyse", "ziele", "profil"];
 const TOP_SCORER_PROJECT_MS = 28 * 24 * 60 * 60 * 1000; // 4 Wochen durchgehend Topscorer
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
@@ -694,7 +855,7 @@ function needsAnalysis(idea, g) {
   return !idea.analysis || idea.analysis.inputKey !== analysisInputKey(idea, g);
 }
 
-function buildAnalysisPrompt(idea, g) {
+function buildAnalysisPrompt(idea, g, premium) {
   const ms = (idea.milestones || [])
     .slice()
     .sort((a, b) => new Date(a.date) - new Date(b.date))
@@ -718,11 +879,13 @@ function buildAnalysisPrompt(idea, g) {
     "Bewerte kritisch und realistisch. Nutze die ganze Skala von 0 bis 10 (5 = durchschnittlich, 8 oder mehr nur für außergewöhnlich passende Ideen). Berücksichtige die Passung zu den Zielen (Verdienst, Zeitrahmen, Branche, nebenher vs. Hauptgewerbe), Marktpotenzial, Umsetzbarkeit und Risiken. Ist die Beschreibung dünn, bewerte vorsichtig und sage, was fehlt.",
     "",
     "Antworte nur mit JSON in genau diesem Format:",
-    '{"score": <Zahl 0-10 mit einer Nachkommastelle>, "summary": "<2-3 Sätze>", "goalFit": "<1-2 Sätze zur Passung zu den Zielen>", "strengths": ["<max. 3 Punkte>"], "risks": ["<max. 3 Punkte>"], "nextStep": "<ein konkreter nächster Schritt>"}',
+    '{"score": <Zahl 0-10 mit einer Nachkommastelle>, "summary": "<2-3 Sätze>", "goalFit": "<1-2 Sätze zur Passung zu den Zielen>", "strengths": ["<max. 3 Punkte>"], "risks": ["<max. 3 Punkte>"], "nextStep": "<ein konkreter nächster Schritt>"' +
+      (premium ? ', "market": "<3-4 Sätze zu Zielgruppe und Marktgröße>", "competition": "<2-4 Sätze zu typischen Wettbewerbern und wie sich die Idee abheben kann>", "revenue": "<2-4 Sätze zu Einnahmemodell und realistischen Preisen, gemessen am angestrebten Verdienst>", "plan": ["<4-5 konkrete Schritte für die nächsten 30 Tage, in Reihenfolge>"]' : "") + "}",
+    ...(premium ? ["", "Gehe in die Tiefe und werde konkret für genau diese Idee. Kennzeichne Zahlen, die du schätzt, als Schätzung."] : []),
   ].join("\n");
 }
 
-function parseAnalysis(raw) {
+function parseAnalysis(raw, premium) {
   const t = String(raw || "").trim();
   const a = t.indexOf("{");
   const b = t.lastIndexOf("}");
@@ -732,7 +895,7 @@ function parseAnalysis(raw) {
   let score = Number(obj.score);
   if (!isFinite(score)) throw { code: "parse" };
   score = Math.round(Math.min(10, Math.max(0, score)) * 10) / 10;
-  const list = (v) => (Array.isArray(v) ? v : []).map((x) => String(x).trim()).filter(Boolean).slice(0, 3);
+  const list = (v, max = 3) => (Array.isArray(v) ? v : []).map((x) => String(x).trim()).filter(Boolean).slice(0, max);
   return {
     score,
     summary: String(obj.summary || "").trim(),
@@ -740,16 +903,28 @@ function parseAnalysis(raw) {
     strengths: list(obj.strengths),
     risks: list(obj.risks),
     nextStep: String(obj.nextStep || "").trim(),
+    ...(premium && {
+      details: {
+        market: String(obj.market || "").trim(),
+        competition: String(obj.competition || "").trim(),
+        revenue: String(obj.revenue || "").trim(),
+        plan: list(obj.plan, 5),
+      },
+    }),
   };
 }
 
 // Fragt die KI: in der Claude-Vorschau direkt über Claude, in der echten App über den eigenen Proxy
-async function aiAsk(system, prompt, getToken) {
+async function aiAsk(system, prompt, getToken, premium) {
   if (window.AI_MODE === "runtime") {
     const sample = window.claude ? await window.claude.use("sample") : null;
     if (!sample) throw { code: "unavailable" };
     const res = await sample(system + "\n\n" + prompt, { cache: false, modelTier: "quick" });
     return res.text;
+  }
+  if (window.GEMINI_ENABLED && window.__geminiAsk) {
+    if (!(getToken && (await getToken()))) throw { code: "not_signed_in" };
+    return await window.__geminiAsk(system, prompt, premium);
   }
   if (!window.AI_ENDPOINT) throw { code: "not_configured" };
   const token = getToken ? await getToken() : null;
@@ -776,8 +951,15 @@ async function aiAsk(system, prompt, getToken) {
 function aiErrorText(e) {
   const code = e && e.code;
   if (code === "not_configured") return "Die KI-Analyse ist noch nicht eingerichtet (Proxy-URL fehlt).";
+  if (code === "appcheck") return "App Check hat die Anfrage abgelehnt (Websiteschlüssel/Domain/Debug-Token prüfen). " + (e.message || "");
+  if (code === "gemini_model") return "Gemini-Modell nicht gefunden — Modellname (GEMINI_MODEL) prüfen. " + (e.message || "");
+  if (code === "gemini_not_enabled") return "Gemini ist im Firebase-Projekt noch nicht freigeschaltet (AI Logic aktivieren). " + (e.message || "");
+  if (code === "gemini_load") return "Gemini-Bibliothek konnte nicht geladen werden. " + (e.message || "");
+  if (code === "gemini_error") return "Gemini-Fehler: " + (e.message || "");
   if (code === "not_granted") return "Zugriff auf die KI wurde abgelehnt.";
-  if (code === "rate_limited") return "Zu viele Anfragen — bitte kurz warten und erneut versuchen.";
+  if (code === "rate_limited") return "Die KI ist gerade ausgelastet. Bitte später erneut versuchen, dieser Versuch zählt nicht zu deinem Tageslimit.";
+  if (code === "limit") return "Dein Tageslimit für KI-Analysen ist erreicht.";
+  if (code === "quota_unavailable") return "Dein Tageslimit konnte nicht geprüft werden. Bitte Verbindung und Uhrzeit des Geräts prüfen und erneut versuchen.";
   if (code === "unavailable") return "Die KI ist in dieser Umgebung nicht verfügbar.";
   if (code === "not_signed_in" || code === "http_401") return "Anmeldung abgelaufen — bitte neu anmelden und erneut versuchen.";
   if (code === "http_403") return "Dein Konto ist für die KI-Analyse nicht freigeschaltet.";
@@ -785,6 +967,600 @@ function aiErrorText(e) {
   if (code === "parse") return "Die KI-Antwort konnte nicht gelesen werden — bitte erneut versuchen.";
   return "Analyse fehlgeschlagen" + (e && e.message ? ": " + e.message : ".");
 }
+
+// ===== Community: Chat (für alle) und Teamsuche (Pitchen nur mit Premium) =====
+const COMMUNITY_STORAGE_KEY = "ideenwerkstatt:community";
+const POSTS = "communityPosts";
+const PITCHES = "communityPitches";
+const COMMUNITY_PAGE = 25;
+const TOPICS = { allgemein: "💬 Allgemein", frage: "❓ Frage", feedback: "🔎 Feedback", erfolg: "🎉 Erfolg" };
+const TEAM_ROLES = {
+  tech: "💻 Technik", design: "🎨 Design", marketing: "📣 Marketing", vertrieb: "🤝 Vertrieb",
+  finanzen: "💶 Finanzen", fach: "🧠 Fachwissen", allround: "🙌 Allrounder",
+};
+const TEAM_EFFORT = { klein: "bis 5 Std./Woche", mittel: "5–15 Std./Woche", voll: "über 15 Std./Woche", offen: "Zeitaufwand offen" };
+const APPLICATION_STATUS = { offen: "⏳ Offen", angenommen: "✅ Angenommen", abgelehnt: "Abgelehnt" };
+const REPORT_REASONS = { spam: "Spam", beleidigung: "Beleidigung", betrug: "Betrug", sonstiges: "Sonstiges" };
+
+function timeAgo(ms) {
+  const min = Math.floor((Date.now() - ms) / 60000);
+  if (min < 1) return "gerade eben";
+  if (min < 60) return `vor ${min} Min.`;
+  if (min < 1440) return `vor ${Math.floor(min / 60)} Std.`;
+  const days = Math.floor(min / 1440);
+  if (days < 30) return days === 1 ? "vor 1 Tag" : `vor ${days} Tagen`;
+  return new Date(ms).toLocaleDateString("de-DE");
+}
+
+function communityErrorText(e) {
+  const code = String((e && e.code) || "");
+  if (code.includes("permission-denied")) return "Kein Zugriff. Wahrscheinlich sind die neuen Firestore-Regeln noch nicht veröffentlicht.";
+  if (code.includes("unavailable")) return "Keine Verbindung. Bitte später erneut versuchen.";
+  if (code.includes("resource-exhausted")) return "Das Tageslimit der Datenbank ist erreicht. Bitte später erneut versuchen.";
+  return "Das hat nicht geklappt. Bitte erneut versuchen.";
+}
+
+// Löschen o. Ä. erst beim zweiten Tippen ausführen
+function ConfirmButton({ label, confirmLabel, onConfirm, className }) {
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    if (!armed) return;
+    const t = setTimeout(() => setArmed(false), 3000);
+    return () => clearTimeout(t);
+  }, [armed]);
+  return (
+    <button className={`${className}${armed ? " cm-armed" : ""}`} onClick={() => { if (armed) { setArmed(false); onConfirm(); } else setArmed(true); }}>
+      {armed ? confirmLabel : label}
+    </button>
+  );
+}
+
+function VoteBox({ kind, post, onError }) {
+  const [mine, setMine] = useState(0);
+  const busy = useRef(false);
+  useEffect(() => {
+    let alive = true;
+    window.community.myVote(kind, post.id).then((v) => { if (alive) setMine(v); }).catch(() => {});
+    return () => { alive = false; };
+  }, [kind, post.id]);
+  async function vote(dir) {
+    if (busy.current) return;
+    busy.current = true;
+    const before = mine, next = mine === dir ? 0 : dir;
+    setMine(next);
+    try { await window.community.vote(kind, post.id, next); }
+    catch (e) { setMine(before); onError(e); }
+    finally { busy.current = false; }
+  }
+  return (
+    <div className="cm-vote" onClick={(e) => e.stopPropagation()}>
+      <button className={mine === 1 ? "cm-up" : ""} onClick={() => vote(1)} aria-label="Hochstimmen" aria-pressed={mine === 1}>▲</button>
+      <b>{post.score}</b>
+      <button className={mine === -1 ? "cm-down" : ""} onClick={() => vote(-1)} aria-label="Runterstimmen" aria-pressed={mine === -1}>▼</button>
+    </div>
+  );
+}
+
+function PostMeta({ kind, post, me }) {
+  return (
+    <div className="cm-meta">
+      {kind === POSTS && <span className="cm-tag">{TOPICS[post.topic] || TOPICS.allgemein}</span>}
+      {kind === PITCHES && <span className={`cm-tag ${post.open ? "cm-tag-open" : ""}`}>{post.open ? "Sucht Team" : "Team gefunden"}</span>}
+      <span>{post.uid === me ? "Du" : post.name} · {timeAgo(post.createdAt)}</span>
+    </div>
+  );
+}
+
+function PitchFacts({ post }) {
+  return (
+    <div className="cm-roles">
+      {(post.roles || []).map((r) => <span className="cm-role" key={r}>{TEAM_ROLES[r] || r}</span>)}
+      <span className="cm-role cm-effort">⏱ {TEAM_EFFORT[post.effort] || TEAM_EFFORT.offen}</span>
+    </div>
+  );
+}
+
+// Melden und Blockieren (für fremde Inhalte)
+function ModerationMenu({ kind, postId, comment, author, onBlock, toast, onError }) {
+  const [open, setOpen] = useState(false);
+  async function report(reason) {
+    setOpen(false);
+    try {
+      await window.community.report(kind, postId, comment ? comment.id : "", reason);
+      toast("Danke, die Meldung ist angekommen.");
+    } catch (e) { onError(e); }
+  }
+  if (!open) return <button className="cm-link" onClick={() => setOpen(true)}>Melden</button>;
+  return (
+    <span className="cm-report">
+      {Object.entries(REPORT_REASONS).map(([k, label]) => <button className="cm-link" key={k} onClick={() => report(k)}>{label}</button>)}
+      <button className="cm-link cm-warn" onClick={() => { setOpen(false); onBlock(author); }}>{author.name} blockieren</button>
+      <button className="cm-link" onClick={() => setOpen(false)}>Abbrechen</button>
+    </span>
+  );
+}
+
+function CommentForm({ placeholder, onSend, onCancel }) {
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  async function send() {
+    if (!text.trim() || busy) return;
+    setBusy(true);
+    const ok = await onSend(text.trim());
+    setBusy(false);
+    if (ok) setText("");
+  }
+  return (
+    <div className="cm-comment-form">
+      <textarea rows={2} maxLength={2000} value={text} placeholder={placeholder} aria-label={placeholder} onChange={(e) => setText(e.target.value)} />
+      <div>
+        {onCancel && <button className="btn-secondary" onClick={onCancel}>Abbrechen</button>}
+        <button className="btn-primary" disabled={busy || !text.trim()} onClick={send}>Senden</button>
+      </div>
+    </div>
+  );
+}
+
+function Comments({ kind, post, me, blocked, onBlock, requireName, toast, onError }) {
+  const [comments, setComments] = useState(null);
+  const [replyTo, setReplyTo] = useState(null);
+  useEffect(() => window.community.watchComments(kind, post.id, setComments, onError), [kind, post.id]);
+
+  async function send(text, parentId) {
+    const name = requireName();
+    if (!name) return false;
+    try {
+      await window.community.comment(kind, post.id, { name, text, parentId });
+      setReplyTo(null);
+      track("community_kommentar");
+      return true;
+    } catch (e) { onError(e); return false; }
+  }
+
+  const list = comments || [];
+  const ids = new Set(list.map((c) => c.id));
+  const childrenOf = (pid) => list.filter((c) => (ids.has(c.parentId) ? c.parentId : "") === pid);
+  function render(c, depth) {
+    const kids = childrenOf(c.id);
+    const hidden = c.deleted || blocked.has(c.uid);
+    if (hidden && kids.length === 0) return null;
+    return (
+      <div className={`cm-comment${depth > 0 && depth < 5 ? " cm-nested" : ""}`} key={c.id}>
+        {hidden ? (
+          <p className="cm-gone">{c.deleted ? "Kommentar gelöscht" : "Blockierter Nutzer"}</p>
+        ) : (
+          <>
+            <div className="cm-meta">
+              <b>{c.uid === me ? "Du" : c.name}</b>
+              {c.uid === post.uid && <span className="cm-tag">Autor</span>}
+              <span>{timeAgo(c.createdAt)}</span>
+            </div>
+            <p className="cm-text">{c.text}</p>
+            <div className="cm-actions">
+              <button className="cm-link" onClick={() => setReplyTo(replyTo === c.id ? null : c.id)}>Antworten</button>
+              {c.uid === me
+                ? <ConfirmButton className="cm-link" label="Löschen" confirmLabel="Wirklich löschen?" onConfirm={() => window.community.removeComment(kind, post.id, c.id).catch(onError)} />
+                : <ModerationMenu kind={kind} postId={post.id} comment={c} author={c} onBlock={onBlock} toast={toast} onError={onError} />}
+            </div>
+            {replyTo === c.id && <CommentForm placeholder={`Antwort an ${c.name}`} onSend={(t) => send(t, c.id)} onCancel={() => setReplyTo(null)} />}
+          </>
+        )}
+        {kids.map((k) => render(k, depth + 1))}
+      </div>
+    );
+  }
+  return (
+    <section className="cm-card">
+      <h3>Kommentare</h3>
+      <CommentForm placeholder="Schreib einen Kommentar" onSend={(t) => send(t, "")} />
+      {comments === null ? <p className="cm-hint">Lädt …</p> : list.length === 0 ? <p className="cm-hint">Noch keine Kommentare. Mach den Anfang.</p> : childrenOf("").map((c) => render(c, 0))}
+    </section>
+  );
+}
+
+// Bewerbungen, die der Autor eines Pitches sieht
+function ApplicationList({ post, blocked, onError }) {
+  const [apps, setApps] = useState(null);
+  useEffect(() => window.community.watchApplications(post.id, setApps, onError), [post.id]);
+  const visible = (apps || []).filter((a) => !blocked.has(a.uid)).sort((a, b) => b.createdAt - a.createdAt);
+  const decide = (a, status) => window.community.decide(post.id, a.uid, status).catch(onError);
+  return (
+    <section className="cm-card">
+      <h3>Bewerbungen{visible.length > 0 ? ` (${visible.length})` : ""}</h3>
+      {apps && visible.length === 0 && <p className="cm-hint">Noch keine Bewerbungen. Du siehst sie hier, sobald sich jemand meldet.</p>}
+      {visible.map((a) => (
+        <div className="cm-application" key={a.uid}>
+          <div className="cm-meta"><b>{a.name}</b><span className="cm-tag">{TEAM_ROLES[a.role] || a.role}</span><span>{timeAgo(a.createdAt)}</span></div>
+          <p className="cm-text">{a.message}</p>
+          <p className="cm-contact">Kontakt: <b>{a.contact}</b></p>
+          {a.status !== "offen" && <span className={`cm-tag ${a.status === "angenommen" ? "cm-tag-open" : ""}`}>{APPLICATION_STATUS[a.status]}</span>}
+          {a.status === "offen" && (
+            <div className="cm-buttons">
+              <button className="btn-primary" onClick={() => decide(a, "angenommen")}>Ins Team aufnehmen</button>
+              <button className="btn-secondary" onClick={() => decide(a, "abgelehnt")}>Ablehnen</button>
+            </div>
+          )}
+        </div>
+      ))}
+    </section>
+  );
+}
+
+// Bewerbungsformular für alle anderen
+function ApplyBox({ post, requireName, toast, onError }) {
+  const [mine, setMine] = useState(undefined);
+  const [open, setOpen] = useState(false);
+  const [role, setRole] = useState((post.roles || [])[0] || "");
+  const [message, setMessage] = useState("");
+  const [contact, setContact] = useState("");
+  const [busy, setBusy] = useState(false);
+  useEffect(() => window.community.watchMyApplication(post.id, setMine, onError), [post.id]);
+  if (mine === undefined) return null;
+
+  if (mine) {
+    return (
+      <section className="cm-card">
+        <h3>Deine Bewerbung</h3>
+        <p className="cm-text">{APPLICATION_STATUS[mine.status]} als {TEAM_ROLES[mine.role] || mine.role}</p>
+        {mine.status === "angenommen" && <p className="cm-hint">{post.name} meldet sich bei dir über: {mine.contact}</p>}
+        {mine.status === "offen" && (
+          <ConfirmButton className="btn-secondary" label="Bewerbung zurückziehen" confirmLabel="Wirklich zurückziehen?" onConfirm={() => window.community.withdraw(post.id).catch(onError)} />
+        )}
+      </section>
+    );
+  }
+  if (!post.open) return null;
+  if (!open) return <button className="btn-primary cm-wide" onClick={() => setOpen(true)}>🙋 Ich will mitmachen</button>;
+
+  async function send() {
+    const name = requireName();
+    if (!name) return;
+    setBusy(true);
+    try {
+      await window.community.apply(post.id, { name, role, message: message.trim(), contact: contact.trim() });
+      track("team_beworben");
+      toast("Bewerbung gesendet ✓");
+      setOpen(false);
+    } catch (e) { onError(e); }
+    setBusy(false);
+  }
+  return (
+    <section className="cm-card">
+      <h3>Mitmachen</h3>
+      <div className="field"><label>Deine Rolle</label>
+        <div className="cm-roles">{post.roles.map((r) => <button key={r} className={`cm-role ${role === r ? "cm-role-on" : ""}`} aria-pressed={role === r} onClick={() => setRole(r)}>{TEAM_ROLES[r] || r}</button>)}</div>
+      </div>
+      <div className="field"><label htmlFor="cm-msg">Warum passt du ins Team?</label>
+        <textarea id="cm-msg" rows={3} maxLength={1000} value={message} onChange={(e) => setMessage(e.target.value)} />
+      </div>
+      <div className="field"><label htmlFor="cm-contact">Kontakt (E-Mail, Discord, Telefon)</label>
+        <input id="cm-contact" type="text" maxLength={120} value={contact} onChange={(e) => setContact(e.target.value)} />
+        <p className="cm-hint">Nur {post.name} sieht deine Nachricht und deinen Kontakt.</p>
+      </div>
+      <div className="cm-buttons">
+        <button className="btn-primary" disabled={busy || !message.trim() || contact.trim().length < 3} onClick={send}>Bewerbung senden</button>
+        <button className="btn-secondary" onClick={() => setOpen(false)}>Abbrechen</button>
+      </div>
+    </section>
+  );
+}
+
+function PostDetail({ kind, initial, me, onBack, ...shared }) {
+  const [post, setPost] = useState(initial);
+  const { onError, onBlock, toast } = shared;
+  useEffect(() => window.community.watchPost(kind, initial.id, setPost, onError), [kind, initial.id]);
+  const back = <button className="cm-back" onClick={onBack}>← Zurück</button>;
+  if (!post) return <>{back}<div className="cm-card"><p className="cm-hint">Dieser Beitrag wurde gelöscht.</p></div></>;
+  const own = post.uid === me;
+  return (
+    <>
+      {back}
+      <article className="cm-card">
+        <PostMeta kind={kind} post={post} me={me} />
+        <h2>{post.title}</h2>
+        {post.text && <p className="cm-text">{post.text}</p>}
+        {kind === PITCHES && <PitchFacts post={post} />}
+        <div className="cm-actions">
+          <VoteBox kind={kind} post={post} onError={onError} />
+          {own && kind === PITCHES && (
+            <button className="cm-link" onClick={() => window.community.setOpen(post.id, !post.open).catch(onError)}>
+              {post.open ? "Team gefunden, Suche beenden" : "Suche wieder öffnen"}
+            </button>
+          )}
+          {own
+            ? <ConfirmButton className="cm-link" label="Löschen" confirmLabel="Wirklich löschen?" onConfirm={() => window.community.remove(kind, post.id).then(onBack).catch(onError)} />
+            : <ModerationMenu kind={kind} postId={post.id} author={post} onBlock={(a) => { onBlock(a); onBack(); }} toast={toast} onError={onError} />}
+        </div>
+      </article>
+      {kind === PITCHES && (own ? <ApplicationList post={post} {...shared} /> : <ApplyBox post={post} {...shared} />)}
+      <Comments kind={kind} post={post} me={me} {...shared} />
+    </>
+  );
+}
+
+function ComposeForm({ kind, ideas, projects, requireName, onDone, onCancel, toast, onError }) {
+  const pitch = kind === PITCHES;
+  const [sourceId, setSourceId] = useState("");
+  const [title, setTitle] = useState("");
+  const [text, setText] = useState("");
+  const [topic, setTopic] = useState("allgemein");
+  const [roles, setRoles] = useState([]);
+  const [effort, setEffort] = useState("offen");
+  const [busy, setBusy] = useState(false);
+  const ready = title.trim().length >= 3 && (!pitch || (roles.length > 0 && text.trim()));
+
+  function pick(id) {
+    setSourceId(id);
+    const src = [...ideas, ...projects].find((i) => i.id === id);
+    if (src) { setTitle((src.title || "").slice(0, 120)); setText((src.description || "").slice(0, 4000)); }
+  }
+  async function send() {
+    const name = requireName();
+    if (!name || !ready) return;
+    setBusy(true);
+    const data = { name, title: title.trim(), text: text.trim(), ...(pitch ? { roles, effort, open: true } : { topic }) };
+    try {
+      await window.community.create(kind, data);
+      track(pitch ? "team_pitch_erstellt" : "community_beitrag_erstellt");
+      toast(pitch ? "Dein Pitch ist online ✓" : "Beitrag ist online ✓");
+      onDone();
+    } catch (e) { onError(e); setBusy(false); }
+  }
+  return (
+    <>
+      <button className="cm-back" onClick={onCancel}>← Zurück</button>
+      <section className="cm-card">
+        <h2>{pitch ? "Idee pitchen" : "Neuer Beitrag"}</h2>
+        {pitch && (
+          <div className="field"><label htmlFor="cm-source">Welche Idee willst du pitchen?</label>
+            <select id="cm-source" value={sourceId} onChange={(e) => pick(e.target.value)}>
+              <option value="">Idee auswählen</option>
+              {ideas.length > 0 && <optgroup label="Ideen">{ideas.map((i) => <option key={i.id} value={i.id}>{i.title}</option>)}</optgroup>}
+              {projects.length > 0 && <optgroup label="Projekte">{projects.map((i) => <option key={i.id} value={i.id}>{i.title}</option>)}</optgroup>}
+            </select>
+          </div>
+        )}
+        {!pitch && (
+          <div className="field"><label>Thema</label>
+            <div className="cm-roles">{Object.entries(TOPICS).map(([k, l]) => <button key={k} className={`cm-role ${topic === k ? "cm-role-on" : ""}`} aria-pressed={topic === k} onClick={() => setTopic(k)}>{l}</button>)}</div>
+          </div>
+        )}
+        <div className="field"><label htmlFor="cm-title">Titel</label>
+          <input id="cm-title" type="text" maxLength={120} value={title} onChange={(e) => setTitle(e.target.value)} />
+        </div>
+        <div className="field"><label htmlFor="cm-body">{pitch ? "Dein Pitch: Problem, Lösung, was ihr zusammen vorhabt" : "Text"}</label>
+          <textarea id="cm-body" rows={6} maxLength={4000} value={text} onChange={(e) => setText(e.target.value)} />
+        </div>
+        {pitch && (
+          <>
+            <div className="field"><label>Wen suchst du?</label>
+              <div className="cm-roles">{Object.entries(TEAM_ROLES).map(([k, l]) => (
+                <button key={k} className={`cm-role ${roles.includes(k) ? "cm-role-on" : ""}`} aria-pressed={roles.includes(k)}
+                  onClick={() => setRoles((r) => (r.includes(k) ? r.filter((x) => x !== k) : [...r, k]))}>{l}</button>
+              ))}</div>
+            </div>
+            <div className="field"><label htmlFor="cm-effort">Zeitaufwand</label>
+              <select id="cm-effort" value={effort} onChange={(e) => setEffort(e.target.value)}>
+                {Object.entries(TEAM_EFFORT).map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+              </select>
+            </div>
+          </>
+        )}
+        <p className="cm-hint">{pitch ? "Alle angemeldeten Nutzer sehen Titel und Pitch. Deine Bewertungen, Ziele und Meilensteine bleiben privat." : "Alle angemeldeten Nutzer sehen diesen Beitrag."}</p>
+        <button className="btn-primary cm-wide" disabled={busy || !ready} onClick={send}>Veröffentlichen</button>
+      </section>
+    </>
+  );
+}
+
+function CommunitySettings({ profile, suggestion, onSave, onCancel }) {
+  const [nick, setNick] = useState(profile.nick || suggestion);
+  const ok = nick.trim().length >= 2;
+  return (
+    <>
+      <button className="cm-back" onClick={onCancel}>← Zurück</button>
+      <section className="cm-card">
+        <h2>Dein Community-Name</h2>
+        <div className="field"><label htmlFor="cm-nick">So sehen dich andere. Deine E-Mail und dein Foto bleiben privat.</label>
+          <input id="cm-nick" type="text" maxLength={30} value={nick} onChange={(e) => setNick(e.target.value)} />
+        </div>
+        <p className="cm-hint">Mit dem Speichern stimmst du den Regeln zu: respektvoll bleiben, kein Spam, keine fremden Daten veröffentlichen. Verstöße können gemeldet und gelöscht werden.</p>
+        <button className="btn-primary cm-wide" disabled={!ok} onClick={() => onSave({ ...profile, nick: nick.trim() })}>Speichern</button>
+      </section>
+      {profile.blocked.length > 0 && (
+        <section className="cm-card">
+          <h3>Blockierte Nutzer</h3>
+          {profile.blocked.map((b) => (
+            <div className="cm-blocked" key={b.uid}><span>{b.name}</span>
+              <button className="btn-secondary" onClick={() => onSave({ ...profile, blocked: profile.blocked.filter((x) => x.uid !== b.uid) }, true)}>Freigeben</button>
+            </div>
+          ))}
+        </section>
+      )}
+    </>
+  );
+}
+
+function CommunityTab({ ideas, projects, profileName, toast }) {
+  const api = window.community;
+  const me = api.uid();
+  const [kind, setKind] = useState(POSTS);
+  const [sort, setSort] = useState("neu"); // neu | top | meine
+  const [count, setCount] = useState(COMMUNITY_PAGE);
+  const [feed, setFeed] = useState(null);
+  const [feedError, setFeedError] = useState("");
+  const [premium, setPremium] = useState(null);
+  const [profile, setProfile] = useState({ nick: "", blocked: [] });
+  const [view, setView] = useState({ name: "feed" }); // feed | post | compose | settings
+  const blocked = new Set(profile.blocked.map((b) => b.uid));
+
+  const onError = (e) => { console.warn("Community", e); toast(communityErrorText(e), 4200); };
+
+  useEffect(() => {
+    api.isPremium().then(setPremium).catch(() => setPremium(false));
+    window.storage.get(COMMUNITY_STORAGE_KEY, false).then((r) => {
+      if (r && r.value) setProfile({ nick: "", blocked: [], ...JSON.parse(r.value) });
+    }).catch(() => {});
+  }, []);
+  useEffect(() => {
+    setFeed(null); setFeedError("");
+  }, [kind, sort]);
+  useEffect(
+    () => api.watchFeed(kind, { sort, mine: sort === "meine", count }, (rows) => { setFeedError(""); setFeed(rows); }, (e) => setFeedError(communityErrorText(e))),
+    [kind, sort, count]
+  );
+  useEffect(() => { window.scrollTo(0, 0); }, [view.name]);
+
+  async function saveProfile(next, stay) {
+    setProfile(next);
+    const res = await window.storage.set(COMMUNITY_STORAGE_KEY, JSON.stringify(next), false);
+    if (!res) toast("Speichern hat nicht geklappt.");
+    if (!stay) setView(base);
+  }
+  // Die Ansicht darunter bleibt erhalten, damit getippter Text nicht verloren geht
+  const settingsOpen = view.name === "settings";
+  const base = settingsOpen ? view.back || { name: "feed" } : view;
+  function openSettings() { if (!settingsOpen) setView({ name: "settings", back: view }); }
+  // Vor dem ersten Schreiben muss ein Name gewählt sein
+  function requireName() {
+    if (profile.nick) return profile.nick;
+    openSettings();
+    return null;
+  }
+  function onBlock(a) {
+    if (blocked.has(a.uid)) return;
+    saveProfile({ ...profile, blocked: [...profile.blocked, { uid: a.uid, name: a.name }] }, true);
+    toast(`${a.name} ist blockiert. Aufheben geht über deinen Community-Namen.`, 3500);
+  }
+  function compose() {
+    const next = { name: "compose", kind };
+    setView(profile.nick ? next : { name: "settings", back: next });
+  }
+  function switchTo(k) { setKind(k); setCount(COMMUNITY_PAGE); setView({ name: "feed" }); }
+
+  const shared = { blocked, onBlock, requireName, toast, onError };
+  const rows = (feed || []).filter((p) => !blocked.has(p.uid));
+  if (sort === "meine") rows.sort((a, b) => b.createdAt - a.createdAt);
+  const pitchTab = kind === PITCHES;
+
+  return (
+    <>
+      <style>{COMMUNITY_CSS}</style>
+      <div className="header">
+        <div>
+          <h1 className="title">Community</h1>
+          <button className="cm-link" onClick={openSettings}>✏️ {profile.nick || "Community-Namen wählen"}</button>
+        </div>
+        {view.name === "feed" && (!pitchTab || premium) && (
+          <button className="add-btn-round" onClick={compose} aria-label={pitchTab ? "Idee pitchen" : "Neuer Beitrag"}>+</button>
+        )}
+      </div>
+      <div className="cm-wrap">
+        {settingsOpen && <CommunitySettings profile={profile} suggestion={(profileName || "").split(" ")[0].slice(0, 30)} onSave={saveProfile} onCancel={() => setView(base)} />}
+        <div className="cm-wrap" hidden={settingsOpen}>
+        {base.name === "compose" && <ComposeForm kind={base.kind} ideas={ideas} projects={projects} onDone={() => { setSort("neu"); setView({ name: "feed" }); }} onCancel={() => setView({ name: "feed" })} {...shared} />}
+        {base.name === "post" && <PostDetail key={base.post.id} kind={base.kind} initial={base.post} me={me} onBack={() => setView({ name: "feed" })} {...shared} />}
+        {base.name === "feed" && (
+          <>
+            <div className="cm-tabs" role="tablist">
+              <button role="tab" aria-selected={!pitchTab} onClick={() => switchTo(POSTS)}>💬 Chat</button>
+              <button role="tab" aria-selected={pitchTab} onClick={() => switchTo(PITCHES)}>🤝 Teamsuche ⭐</button>
+            </div>
+            {api.setTestPremium && (
+              <label className="cm-test"><input type="checkbox" checked={!!premium} onChange={(e) => { api.setTestPremium(e.target.checked); setPremium(e.target.checked); }} /> Testschalter: Premium an</label>
+            )}
+            {pitchTab && premium === false && (
+              <section className="pv-premium">
+                <div className="pv-premium-badge">⭐ Premium</div>
+                <h3>Finde Mitglieder für deine Idee</h3>
+                <p>Mit Premium stellst du deine Idee hier vor und sammelst Bewerbungen. Ansehen und mitmachen kannst du auch ohne Premium.</p>
+              </section>
+            )}
+            <div className="cm-sort">
+              {[["neu", "Neu"], ["top", "Beliebt"], ["meine", "Meine"]].map(([k, l]) => (
+                <button key={k} className={`goals-chip ${sort === k ? "goals-chip-active" : ""}`} onClick={() => { setSort(k); setCount(COMMUNITY_PAGE); }}>{l}</button>
+              ))}
+            </div>
+            {feedError ? <div className="cm-card"><p className="cm-text">{feedError}</p></div>
+              : feed === null ? <p className="cm-hint cm-center">Lädt …</p>
+              : rows.length === 0 ? <div className="cm-card"><p className="cm-hint cm-center">{pitchTab ? "Hier ist noch kein Pitch." : "Hier ist noch kein Beitrag. Schreib den ersten."}</p></div>
+              : rows.map((p) => (
+                <article className="cm-card cm-row" key={p.id}>
+                  <VoteBox kind={kind} post={p} onError={onError} />
+                  <button className="cm-open" onClick={() => setView({ name: "post", kind, post: p })}>
+                    <PostMeta kind={kind} post={p} me={me} />
+                    <strong>{p.title}</strong>
+                    {p.text && <span className="cm-preview">{p.text}</span>}
+                    {pitchTab && <PitchFacts post={p} />}
+                    <span className="cm-count">💬 {p.commentCount} {p.commentCount === 1 ? "Kommentar" : "Kommentare"}</span>
+                  </button>
+                </article>
+              ))}
+            {feed && feed.length >= count && <button className="btn-secondary cm-wide" onClick={() => setCount(count + COMMUNITY_PAGE)}>Mehr laden</button>}
+          </>
+        )}
+        </div>
+      </div>
+    </>
+  );
+}
+
+const COMMUNITY_CSS = `
+  .cm-wrap { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+  .cm-wrap[hidden] { display: none; }
+  .cm-wrap > .cm-wrap { width: 100%; }
+  .cm-card { background: var(--surface); border-radius: var(--card-radius); box-shadow: var(--card-shadow); padding: 16px; }
+  .cm-card h2 { font-family: 'Baloo 2', cursive; font-size: 21px; line-height: 1.25; margin: 6px 0 10px; overflow-wrap: anywhere; }
+  .cm-card h3 { font-family: 'Baloo 2', cursive; font-size: 17px; margin: 0 0 10px; }
+  .cm-tabs { display: flex; background: var(--surface); border-radius: 999px; padding: 4px; box-shadow: var(--card-shadow); }
+  .cm-tabs button { flex: 1; min-height: 40px; border: none; background: none; border-radius: 999px; font: 700 14px 'Nunito', sans-serif; color: var(--ink-dim); cursor: pointer; }
+  .cm-tabs button[aria-selected="true"] { background: var(--navy); color: #fff; }
+  .cm-sort { display: flex; gap: 8px; }
+  .cm-test { font-size: 13px; color: var(--ink-dim); padding: 0 6px; }
+  .cm-row { display: flex; gap: 10px; padding: 12px 14px 12px 8px; }
+  .cm-row > .cm-vote { flex-direction: column; }
+  .cm-vote { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+  .cm-vote b { font-size: 14px; min-width: 24px; text-align: center; font-variant-numeric: tabular-nums; }
+  .cm-vote button { width: 36px; height: 32px; border: none; background: none; border-radius: 10px; color: #A79CC9; font-size: 14px; cursor: pointer; }
+  .cm-vote .cm-up { color: #0A9E78; background: rgba(6,214,160,0.15); }
+  .cm-vote .cm-down { color: #C2305F; background: rgba(255,93,143,0.15); }
+  .cm-open { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; text-align: left; background: none; border: none; padding: 4px 0; font-family: 'Nunito', sans-serif; color: var(--ink); cursor: pointer; }
+  .cm-open strong { font-size: 16px; line-height: 1.3; overflow-wrap: anywhere; }
+  .cm-preview { font-size: 14px; line-height: 1.45; color: #5D5285; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+  .cm-count { font-size: 12.5px; font-weight: 700; color: var(--ink-dim); }
+  .cm-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 12.5px; color: var(--ink-dim); overflow-wrap: anywhere; }
+  .cm-meta b { color: var(--ink); }
+  .cm-tag { background: var(--surface-2); color: #5D5285; font-size: 11.5px; font-weight: 800; padding: 2px 9px; border-radius: 999px; }
+  .cm-tag-open { background: rgba(6,214,160,0.18); color: #0B5F49; }
+  .cm-text { font-size: 14.5px; line-height: 1.55; margin: 6px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .cm-roles { display: flex; flex-wrap: wrap; gap: 6px; }
+  .cm-role { background: var(--surface-2); border: none; border-radius: 999px; padding: 5px 11px; font: 700 12.5px 'Nunito', sans-serif; color: #5D5285; }
+  button.cm-role { min-height: 38px; padding: 6px 14px; cursor: pointer; }
+  .cm-role-on { background: var(--navy); color: #fff; }
+  .cm-effort { background: none; padding-left: 2px; }
+  .cm-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; margin-top: 6px; }
+  .cm-link { background: none; border: none; padding: 6px 0; font: 700 12.5px 'Nunito', sans-serif; color: var(--ink-dim); cursor: pointer; }
+  .cm-link:hover { color: var(--ink); }
+  .cm-warn, .cm-armed { color: #C2305F; }
+  .cm-report { display: inline-flex; flex-wrap: wrap; gap: 2px 14px; background: var(--surface-2); border-radius: 12px; padding: 2px 12px; }
+  .cm-back { align-self: flex-start; background: var(--surface); border: none; border-radius: 999px; min-height: 38px; padding: 0 16px; font: 700 13.5px 'Nunito', sans-serif; color: var(--ink); box-shadow: var(--card-shadow); cursor: pointer; }
+  .cm-comment { padding-top: 12px; }
+  .cm-comment + .cm-comment, .cm-comment-form + .cm-comment { border-top: 1px solid var(--line); margin-top: 10px; }
+  .cm-nested, .cm-comment + .cm-nested { border-top: none; border-left: 2px solid var(--line); margin-top: 8px; padding: 4px 0 0 12px; }
+  .cm-comment-form { display: flex; flex-direction: column; gap: 8px; }
+  .cm-comment-form > div { display: flex; justify-content: flex-end; gap: 8px; }
+  .cm-comment-form textarea, .cm-card select { width: 100%; background: var(--surface-2); border: 1px solid var(--line); border-radius: 14px; padding: 10px 12px; font: 400 14px 'Nunito', sans-serif; color: var(--ink); resize: vertical; }
+  .cm-card .field label { font-size: 13px; }
+  .cm-hint { font-size: 13px; line-height: 1.45; color: var(--ink-dim); margin: 6px 0 12px; }
+  .cm-center { text-align: center; }
+  .cm-gone { font-size: 13px; font-style: italic; color: var(--ink-dim); margin: 0; }
+  .cm-wide { width: 100%; min-height: 46px; }
+  .cm-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  .cm-application + .cm-application { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 14px; }
+  .cm-contact { font-size: 13.5px; margin: 6px 0; overflow-wrap: anywhere; }
+  .cm-blocked { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: 14px; padding: 6px 0; }
+  .cm-wrap .btn-primary:disabled { opacity: 0.45; }
+`;
 
 function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken }) {
   const [ideas, setIdeas] = useState([]);
@@ -830,6 +1606,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
   const [analyzingIds, setAnalyzingIds] = useState({});
   const [analyzeProgress, setAnalyzeProgress] = useState(null);
   const [analysisMsg, setAnalysisMsg] = useState("");
+  const [quota, setQuota] = useState(null); // { premium, used, limit, resetsAt }
   const [consent, setConsent] = useState(() => {
     try { return localStorage.getItem("sb_analytics_consent"); } catch (e) { return null; }
   });
@@ -840,7 +1617,9 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
   });
   const ideasRef = useRef([]);
   ideasRef.current = ideas;
-  const aiMode = window.AI_MODE === "runtime" ? "runtime" : (window.AI_ENDPOINT ? "proxy" : "none");
+  const aiMode = window.AI_MODE === "runtime" ? "runtime" : (window.GEMINI_ENABLED ? "gemini" : (window.AI_ENDPOINT ? "proxy" : "none"));
+  const openCount = ideas.filter((i) => needsAnalysis(i, goals)).length;
+  const quotaLeft = quota ? Math.max(0, quota.limit - quota.used) : null; // null = noch nicht bekannt
   const profileName = userName || (userEmail ? userEmail.split("@")[0] : "Gast");
   const profileInitial = profileName.trim().charAt(0).toUpperCase() || "?";
   const titleRef = useRef(null);
@@ -928,6 +1707,23 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
       }
     })();
   }, []);
+
+  // Beim Öffnen des Tabs neu laden: Zähler, Tag oder Premium können sich geändert haben
+  useEffect(() => {
+    if (activeTab === "analyse") loadQuota().catch(() => {});
+  }, [activeTab]);
+
+  async function loadQuota() {
+    try {
+      const q = await window.aiQuota.status();
+      setQuota(q);
+      return q;
+    } catch (e) {
+      console.warn("KI-Tageslimit", e);
+      setQuota(null);
+      throw { code: "quota_unavailable" };
+    }
+  }
 
   async function persist(next) {
     setIdeas(next);
@@ -1419,8 +2215,19 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
   }
 
   async function runAnalysisFor(idea) {
-    const raw = await aiAsk(AI_SYSTEM, buildAnalysisPrompt(idea, goals), getToken);
-    const parsed = parseAnalysis(raw);
+    const { premium, used, limit } = await loadQuota();
+    if (used >= limit) throw { code: "limit" };
+    const raw = await aiAsk(AI_SYSTEM, buildAnalysisPrompt(idea, goals, premium), getToken, premium);
+    const parsed = parseAnalysis(raw, premium);
+    // Erst zählen, dann anzeigen: Fehlversuche kosten nichts, ungezählte Ergebnisse gibt es nicht
+    try {
+      await window.aiQuota.count();
+    } catch (e) {
+      console.warn("KI-Tageslimit", e);
+      const now = await loadQuota();
+      throw { code: now.used >= now.limit ? "limit" : "quota_unavailable" };
+    }
+    setQuota((q) => q && { ...q, used: q.used + 1 });
     return { ...parsed, createdAt: Date.now(), inputKey: analysisInputKey(idea, goals) };
   }
 
@@ -2494,7 +3301,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
         @keyframes toast-in { from { opacity: 0; translate: 0 16px; scale: 0.9; } to { opacity: 1; translate: 0 0; scale: 1; } }
         .nav-track { position: relative; display: flex; width: 100%; }
         .nav-pill {
-          position: absolute; top: 0; bottom: 0; left: 0; width: calc(100% / 6); pointer-events: none;
+          position: absolute; top: 0; bottom: 0; left: 0; width: calc(100% / 7); pointer-events: none;
           transform: translateX(calc(var(--i, 0) * 100%));
           transition: transform 0.55s cubic-bezier(0.34, 1.4, 0.5, 1);
         }
@@ -2599,6 +3406,10 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
           cursor: pointer; font-family: inherit; font-size: inherit; padding: 0;
         }
         .analysis-toolbar { max-width: 720px; margin: 0 auto 14px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+        .analysis-quota { font-size: 13px; color: var(--ink-dim); }
+        .analysis-premium { max-width: 720px; margin: 0 auto 14px; }
+        .analysis-premium p { margin-bottom: 0; }
+        .analysis-block ol { margin: 4px 0 0; padding-left: 20px; }
         .analysis-list { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
         .analysis-card { background: var(--surface); border-radius: var(--card-radius); box-shadow: var(--card-shadow); padding: 18px 20px; }
         .analysis-card-top { display: flex; align-items: center; gap: 10px; }
@@ -2839,8 +3650,8 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
           .account-chip { font-size: 10.5px; padding: 4px 8px; gap: 5px; }
           .signout-link { font-size: 10.5px; }
           .add-btn-round { width: 40px; height: 40px; font-size: 20px; }
-          .nav-item { padding: 6px 5px; }
-          .nav-label { font-size: 10px; }
+          .nav-item { padding: 6px 0; }
+          .nav-label { font-size: clamp(8.5px, 2.4vw, 10px); }
           .analysis-cols { grid-template-columns: 1fr; gap: 0; }
 
           .toolbar { margin-bottom: 14px; padding-bottom: 10px; gap: 8px; }
@@ -3201,6 +4012,8 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
         </>
       )}
 
+      {activeTab === "community" && <CommunityTab ideas={ideas} projects={projects} profileName={profileName} toast={showToast} />}
+
       {activeTab === "papierkorb" && (
         <>
           <div className="header">
@@ -3299,16 +4112,31 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
               <div className="analysis-toolbar">
                 <button
                   className="btn-primary"
-                  disabled={aiMode === "none" || !!analyzeProgress || ideas.filter((i) => needsAnalysis(i, goals)).length === 0}
+                  disabled={aiMode === "none" || !!analyzeProgress || openCount === 0 || quotaLeft === 0}
                   onClick={analyzeAll}
                 >
                   {analyzeProgress
                     ? `Analysiere ${analyzeProgress.done + 1} von ${analyzeProgress.total} …`
-                    : `🤖 Alle offenen analysieren (${ideas.filter((i) => needsAnalysis(i, goals)).length})`}
+                    : `🤖 Alle offenen analysieren (${quotaLeft > 0 && quotaLeft < openCount ? `${quotaLeft} von ${openCount}` : openCount})`}
                 </button>
+                {quota && (
+                  <span className="analysis-quota">
+                    {quotaLeft > 0
+                      ? `Heute noch ${quotaLeft} von ${quota.limit} Analysen`
+                      : `Tageslimit erreicht (${quota.limit} Analysen). Neu ab ${new Date(quota.resetsAt).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" })} Uhr`}
+                  </span>
+                )}
               </div>
 
-              {analysisMsg && <div className="error-banner">{analysisMsg}</div>}
+              {analysisMsg && quotaLeft !== 0 && <div className="error-banner">{analysisMsg}</div>}
+
+              {quota && !quota.premium && (
+                <section className="pv-premium analysis-premium">
+                  <div className="pv-premium-badge">⭐ Premium</div>
+                  <h3>Hol das volle Potenzial aus deinen Ideen</h3>
+                  <p>Mit Premium bekommst du {window.AI_LIMITS.premium} statt {window.AI_LIMITS.free} Analysen am Tag, das stärkere KI-Modell und zu jeder Idee Markt, Wettbewerb, Einnahmen und einen 30-Tage-Plan.</p>
+                </section>
+              )}
 
               <div className="analysis-list">
                 {[...ideas].sort((a, b) => computeScore(b) - computeScore(a)).map((idea) => {
@@ -3354,6 +4182,18 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
                               <p>{a.nextStep}</p>
                             </div>
                           )}
+                          {a.details && [["👥 Zielgruppe und Markt", a.details.market], ["🥊 Wettbewerb", a.details.competition], ["💶 Einnahmen", a.details.revenue]].map(([label, text]) => text && (
+                            <div className="analysis-block" key={label}>
+                              <b>{label}</b>
+                              <p>{text}</p>
+                            </div>
+                          ))}
+                          {a.details && a.details.plan.length > 0 && (
+                            <div className="analysis-block">
+                              <b>🗓️ Plan für 30 Tage</b>
+                              <ol>{a.details.plan.map((s, i) => <li key={i}>{s}</li>)}</ol>
+                            </div>
+                          )}
                           <div className="analysis-meta">
                             Analysiert am {new Date(a.createdAt).toLocaleDateString("de-DE")} · Anteil am Score: 20 %
                           </div>
@@ -3365,7 +4205,7 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
                       <div className="analysis-actions">
                         <button
                           className="btn-secondary"
-                          disabled={busy || aiMode === "none" || !!analyzeProgress}
+                          disabled={busy || aiMode === "none" || !!analyzeProgress || quotaLeft === 0}
                           onClick={() => analyzeIdea(idea.id)}
                         >
                           {busy ? "⏳ Analysiere …" : a ? "Neu analysieren" : "🤖 Analysieren"}
@@ -3826,6 +4666,13 @@ function IdeenWerkstatt({ userEmail, userName, userPhoto, onSignOut, getToken })
         >
           <span className="nav-icon">🏆</span>
           <span className="nav-label">Projekte</span>
+        </button>
+        <button
+          className={`nav-item ${activeTab === "community" ? "nav-item-active" : ""}`}
+          onClick={() => setActiveTab("community")}
+        >
+          <span className="nav-icon">💬</span>
+          <span className="nav-label">Community</span>
         </button>
         <button
           className={`nav-item ${activeTab === "papierkorb" ? "nav-item-active" : ""}`}
