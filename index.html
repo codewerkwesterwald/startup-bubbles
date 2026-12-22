@@ -37,7 +37,10 @@
     --c-red: #ff7b72; --c-red-solid: #b62324; --c-red-soft: #35171a;
     --c-gold-soft: #272115; --c-gold-line: #66511d; --c-gold-ink: #ffe3a0; } }
   * { box-sizing: border-box; }
-  html, body { overflow-x: hidden; -webkit-text-size-adjust: 100%; touch-action: manipulation; overscroll-behavior: none; }
+  html, body { -webkit-text-size-adjust: 100%; touch-action: manipulation; }
+  /* Nur html scrollt. Wäre auch body ein Scrollbereich, schluckt er in Chrome und Edge das Mausrad */
+  html { overflow-x: hidden; overscroll-behavior: none; }
+  body { overflow-x: clip; }
   html, body, #root { margin: 0; padding: 0; min-height: 100%; }
   body { background: #F7F1FE; }
   .login-gate {
@@ -179,7 +182,7 @@
 
 <script>
   // ===== APP-VERSION — bei jedem Update erhöhen =====
-  window.APP_VERSION = "1.16.0";
+  window.APP_VERSION = "1.16.1";
   // URL des KI-Proxys (Cloudflare Worker) hier eintragen, z. B. "https://startup-bubbles-ki.DEINNAME.workers.dev"
   window.AI_ENDPOINT = "";
   // ===== KI über Gemini (Firebase AI Logic) =====
